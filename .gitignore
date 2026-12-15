@@ -1,0 +1,7 @@
+/target
+*.exe
+*.pdb
+*.tmp
+dist/
+
+.venv-winuse/

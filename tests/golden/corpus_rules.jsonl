@@ -1,0 +1,28 @@
+{"id":"c01-single-term","query":"gadmarc","expect":{"find_all":["gadmarc_name.txt","plain_content.txt","gadmarc_both.txt","gadmarc_three.txt","deep_inside.txt","big.md","web_page.html","report.txt","gadmarc_report.txt"],"exclude":["notes.txt","marker_skip.tmp"],"top":["gadmarc_name.txt","gadmarc_both.txt","gadmarc_three.txt"],"note":"один термин; имя файла > содержимого; .tmp исключается по file_extensions_to_skip; notes.txt без маркера не входит"}}
+{"id":"c02-and-terms","query":"quarterly report","expect":{"find_all":["report.txt"],"exclude":["gadmarc_three.txt","big.md"],"note":"несколько слов = AND по умолчанию (match_all_terms=true)"}}
+{"id":"c03-phrase","query":"\"gadmarc quarterly report\"","expect":{"find_all":["report.txt"],"note":"точная фраза в кавычках (по позициям токенов)"}}
+{"id":"c04-minus","query":"gadmarc -three","expect":{"find_all":["gadmarc_name.txt","plain_content.txt","gadmarc_both.txt","big.md","web_page.html","report.txt"],"exclude":["gadmarc_three.txt"],"note":"оператор - исключает слово (проверено на живом API)"}}
+{"id":"c05-name-beats-content","query":"gadmarc","expect":{"top":["gadmarc_name.txt","gadmarc_both.txt"],"note":"совпадение по имени файла выше совпадения только по содержимому"}}
+{"id":"c06-frequency","query":"gadmarc","expect":{"top":["gadmarc_three.txt"],"before":[["big.md","plain_content.txt"],["gadmarc_both.txt","gadmarc_name.txt"]],"note":"частота термина: name+8× выше name+1×; среди content-only big.md(13×) выше plain_content(1×)"}}
+{"id":"c07-html-title","query":"webpage","expect":{"find_all":["web_page.html"],"note":"html: индексируется заголовок <title> и содержимое"}}
+{"id":"c08-excluded-ext","query":"gadmarc","expect":{"exclude":["marker_skip.tmp"],"note":"расширения из file_extensions_to_skip (tmp) не индексируются даже по имени"}}
+{"id":"c09-subfolder","query":"buried","expect":{"find_all":["deep_inside.txt"],"note":"файлы в подпапках корпуса индексируются"}}
+{"id":"c10-filetype-and-name","query":"gadmarc filetype:html","expect":{"find_all":["web_page.html"],"exclude":["gadmarc_name.txt"],"note":"оператор filetype: (поддерживаем сами; в HTTP-API оригинала не работал — см. oracle 6.5)"}}
+{"id":"c11-name-vs-content","query":"report","expect":{"find_all":["gadmarc_report.txt","report.txt"],"before":[["report.txt","gadmarc_report.txt"]],"note":"report.txt = имя+содержимое выше gadmarc_report.txt = только имя; вклад пути у файлов одной папки одинаков"}}
+{"id":"c12-cyrillic","query":"отчёт","expect":{"find_all":["otchet.txt"],"note":"кириллический термин в содержимом находится; сниппет не падает"}}
+{"id":"c13-dir-searchable","query":"corpus","expect":{"find_all":["report.txt","gadmarc_name.txt","otchet.txt"],"note":"GDS ищет по пути (COM Query API): имя каталога 'corpus' находит файлы; ранее считалось иначе (oracle §6.7 — ошибка)"}}
+{"id":"c14-docx-content","query":"zebradocx","expect":{"find_all":["office.docx"],"note":"DOCX: текст извлекается из word/document.xml"}}
+{"id":"c15-pdf-content","query":"zebrapdf","expect":{"find_all":["sample.pdf"],"note":"PDF: текст страниц через lopdf"}}
+{"id":"c16-xlsx-content","query":"zebraxlsx","expect":{"find_all":["sheet.xlsx"],"note":"XLSX: текст ячеек из sharedStrings"}}
+{"id":"c17-pptx-content","query":"zebrapptx","expect":{"find_all":["deck.pptx"],"note":"PPTX: текст слайдов из ppt/slides/*.xml"}}
+{"id":"c18-audio-id3","query":"zebraaudio","expect":{"find_all":["track.mp3"],"note":"MP3: метаданные ID3 (название) индексируются"}}
+{"id":"c19-utf16","query":"zebrautf16","expect":{"find_all":["notes_utf16.txt"],"note":"UTF-16 (LE с BOM) декодируется и индексируется"}}
+{"id":"c20-email-from","query":"from:zebrasender","expect":{"find_all":["msg.eml"],"exclude":["gadmarc_name.txt"],"note":"email-оператор from: сопоставляется с заголовком письма"}}
+{"id":"c21-email-subject","query":"subject:zebra","expect":{"find_all":["msg.eml"],"note":"email-оператор subject: ищет по теме письма"}}
+{"id":"c22-email-body","query":"zebrabody","expect":{"find_all":["msg.eml"],"note":"тело письма .eml индексируется"}}
+{"id":"c23-legacy-doc","query":"zebralegacydoc","expect":{"find_all":["legacy.doc"],"note":"DOC (OLE/CFB): эвристическое извлечение UTF-16 текста"}}
+{"id":"c24-legacy-xls","query":"zebralegacyxls","expect":{"find_all":["legacy.xls"],"note":"XLS (OLE/CFB): строки BIFF SST"}}
+{"id":"c25-legacy-ppt","query":"zebralegacyppt","expect":{"find_all":["legacy.ppt"],"note":"PPT (OLE/CFB): атомы TextCharsAtom"}}
+{"id":"c26-msg-body","query":"zebramsgbody","expect":{"find_all":["legacy.msg"],"note":"Outlook .msg: тело (Body) индексируется"}}
+{"id":"c27-msg-from","query":"from:zebramsgsender","expect":{"find_all":["legacy.msg"],"note":"Outlook .msg: оператор from: по SenderEmailAddress"}}
+{"id":"c28-proximity","query":"alpha beta","expect":{"find_all":["prox_close.txt","prox_far.txt"],"before":[["prox_close.txt","prox_far.txt"]],"note":"бонус за близость терминов: соседние слова выше далёких"}}

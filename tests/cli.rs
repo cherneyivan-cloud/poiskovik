@@ -1,0 +1,288 @@
+//! Интеграционные тесты CLI: реальные вызовы бинаря `gdesktop`.
+//!
+//! Проверяют сквозной сценарий `index → search → status`, диагностику повреждённого
+//! индекса и подсказку для запроса из одних фильтров.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_gdesktop")
+}
+
+fn temp_index_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gdesktop_cli_{tag}_{}_{}",
+        std::process::id(),
+        unique()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn unique() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn run(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(bin())
+        .args(args)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("запуск gdesktop");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn index_search_status_end_to_end() {
+    let dir = temp_index_dir("e2e");
+    let dir_s = dir.to_string_lossy().into_owned();
+
+    let (ok, out, err) = run(&["--index-dir", &dir_s, "index", "tests/corpus"]);
+    assert!(ok, "index не прошёл: {err}");
+    assert!(out.contains("Документов в индексе"), "вывод index: {out}");
+
+    let (ok, out, err) = run(&["--index-dir", &dir_s, "search", "gadmarc", "-n", "5"]);
+    assert!(ok, "search не прошёл: {err}");
+    assert!(
+        out.contains("gadmarc_three.txt"),
+        "ожидался gadmarc_three.txt в выводе: {out}"
+    );
+
+    let (ok, out, _) = run(&["--index-dir", &dir_s, "status"]);
+    assert!(ok);
+    assert!(out.contains("документов"), "вывод status: {out}");
+
+    let (ok, out, err) = run(&["--index-dir", &dir_s, "status", "--json"]);
+    assert!(ok, "stderr: {err}");
+    assert!(out.contains("\"documents\""), "вывод status --json: {out}");
+    assert!(out.contains("\"index_present\": true"), "вывод: {out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_index_is_reported_as_error() {
+    let dir = temp_index_dir("corrupt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.json"), b"{ broken json").unwrap();
+    let dir_s = dir.to_string_lossy().into_owned();
+
+    let (ok, _out, err) = run(&["--index-dir", &dir_s, "search", "test"]);
+    assert!(!ok, "повреждённый индекс должен приводить к ошибке");
+    assert!(err.contains("поврежд"), "stderr: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_index_prints_hint() {
+    let dir = temp_index_dir("missing");
+    let dir_s = dir.to_string_lossy().into_owned();
+    let (ok, out, _) = run(&["--index-dir", &dir_s, "search", "test"]);
+    assert!(ok, "отсутствие индекса — не ошибка, а подсказка");
+    assert!(out.contains("Индекс не найден"), "вывод: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filter_only_query_returns_results() {
+    let dir = temp_index_dir("filteronly");
+    let dir_s = dir.to_string_lossy().into_owned();
+    run(&["--index-dir", &dir_s, "index", "tests/corpus"]);
+    // Запрос из одного фильтра теперь допустим (кандидаты — все документы).
+    let (ok, out, err) = run(&["--index-dir", &dir_s, "search", "filetype:txt", "-n", "3"]);
+    assert!(ok, "stderr: {err}");
+    assert!(out.contains("Найдено"), "вывод: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn index_without_args_reuses_roots() {
+    let dir = temp_index_dir("roots");
+    let dir_s = dir.to_string_lossy().into_owned();
+    let (ok, _, _) = run(&["--index-dir", &dir_s, "index", "tests/corpus"]);
+    assert!(ok);
+    let (ok, out, err) = run(&["--index-dir", &dir_s, "index"]);
+    assert!(ok, "stderr: {err}");
+    assert!(out.contains("Сканирование"), "вывод: {out}");
+    assert!(!out.contains("каталоги не указаны"), "вывод: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_json_output() {
+    let dir = temp_index_dir("json");
+    let dir_s = dir.to_string_lossy().into_owned();
+    run(&["--index-dir", &dir_s, "index", "tests/corpus"]);
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &dir_s,
+        "search",
+        "gadmarc",
+        "-n",
+        "1",
+        "--json",
+    ]);
+    assert!(ok, "stderr: {err}");
+    assert!(out.contains("\"title\": \"gadmarc_"), "вывод: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_are_used_by_index() {
+    let index = temp_index_dir("settings_index");
+    let corpus = temp_index_dir("settings_corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::write(corpus.join("note.txt"), "zebrasettings").unwrap();
+    let index_s = index.to_string_lossy().into_owned();
+    let corpus_s = corpus.to_string_lossy().into_owned();
+
+    let (ok, out, err) = run(&["--index-dir", &index_s, "settings", &corpus_s]);
+    assert!(ok, "settings: {err}");
+    assert!(out.contains("Настройки сохранены"), "вывод: {out}");
+
+    let (ok, out, err) = run(&["--index-dir", &index_s, "settings", "--show"]);
+    assert!(ok, "settings --show: {err}");
+    assert!(out.contains(&corpus_s), "вывод: {out}");
+
+    // `index` без аргументов берёт папки из настроек.
+    let (ok, out, err) = run(&["--index-dir", &index_s, "index"]);
+    assert!(ok, "index: {err}");
+    assert!(out.contains("Документов в индексе"), "вывод: {out}");
+    let (ok, out, err) = run(&["--index-dir", &index_s, "search", "zebrasettings", "--json"]);
+    assert!(ok, "search: {err}");
+    assert!(out.contains("note.txt"), "вывод: {out}");
+
+    let _ = std::fs::remove_dir_all(&index);
+    let _ = std::fs::remove_dir_all(&corpus);
+}
+
+#[test]
+fn reindex_keeps_imported_mail() {
+    let index = temp_index_dir("keepmail");
+    let profile = temp_index_dir("tbprofile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("Inbox"),
+        "From - Mon Nov 24 09:00:00 2026\nSubject: Zebra mail\nFrom: a@example.com\n\nmail body needle\n",
+    )
+    .unwrap();
+    let index_s = index.to_string_lossy().into_owned();
+    let profile_s = profile.to_string_lossy().into_owned();
+
+    let (ok, _, err) = run(&["--index-dir", &index_s, "index", "tests/corpus"]);
+    assert!(ok, "index: {err}");
+    let (ok, _, err) = run(&[
+        "--index-dir",
+        &index_s,
+        "tb",
+        "--profile",
+        &profile_s,
+        "--import",
+    ]);
+    assert!(ok, "tb: {err}");
+
+    // Повторная индексация каталога не должна стереть импортированную почту.
+    let (ok, _, err) = run(&["--index-dir", &index_s, "index", "tests/corpus"]);
+    assert!(ok, "повторный index: {err}");
+    let (ok, out, err) = run(&["--index-dir", &index_s, "search", "Zebra", "--json"]);
+    assert!(ok, "search: {err}");
+    assert!(
+        out.contains("tb://"),
+        "импортированное письмо исчезло после переиндексации: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&index);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn parser_worker_protocol_returns_pdf_content_and_title() {
+    use std::io::{Read, Write};
+    let mut child = Command::new(bin())
+        .arg("--extract-worker")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("воркер");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/sample.pdf");
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+    stdin.write_all(&[2u8]).unwrap();
+    stdin
+        .write_all(&(bytes.len() as u64).to_le_bytes())
+        .unwrap();
+    stdin.write_all(&bytes).unwrap();
+    stdin.flush().unwrap();
+
+    let mut len_b = [0u8; 8];
+    stdout.read_exact(&mut len_b).unwrap();
+    let len = u64::from_le_bytes(len_b) as usize;
+    let mut content = vec![0u8; len];
+    stdout.read_exact(&mut content).unwrap();
+    let mut title_len_b = [0u8; 8];
+    stdout.read_exact(&mut title_len_b).unwrap();
+    let title_len = u64::from_le_bytes(title_len_b) as usize;
+    let mut title = vec![0u8; title_len];
+    stdout.read_exact(&mut title).unwrap();
+    assert!(!content.is_empty(), "PDF-текст извлечён воркером");
+    let _ = title;
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "воркер завершился без ошибки");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pdf_parser_timeout_kills_worker_and_logs_skip() {
+    let dir = temp_index_dir("pdf_timeout");
+    let corpus = dir.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/sample.pdf"),
+        corpus.join("slow.pdf"),
+    )
+    .unwrap();
+    let index = dir.join("index");
+    let index_s = index.to_string_lossy().into_owned();
+    let corpus_s = corpus.to_string_lossy().into_owned();
+    let started = std::time::Instant::now();
+    let out = Command::new(bin())
+        .args(["--index-dir", &index_s, "index", &corpus_s])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_PDF_TIMEOUT_SECS", "1")
+        .env("GDESKTOP_PARSER_TEST_STALL_MS", "5000")
+        .output()
+        .expect("gdesktop");
+    assert!(
+        out.status.success(),
+        "индексация должна продолжиться после таймаута: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "зависший PDF не должен блокировать индексацию"
+    );
+    let log = std::fs::read_to_string(index.join("pdf_skipped.log")).unwrap_or_default();
+    assert!(
+        log.contains("таймаут") && log.contains("slow.pdf"),
+        "пропуск PDF залогирован: {log:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autostart_status_works() {
+    let (ok, out, err) = run(&["autostart", "status"]);
+    assert!(ok, "stderr: {err}");
+    assert!(out.contains("Автозапуск"), "вывод: {out}");
+}

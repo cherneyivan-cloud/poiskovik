@@ -1,0 +1,122 @@
+//! Фоновая индексация для GUI: потоковый Tantivy-проход и legacy-ветка.
+
+use gdesktop::search::Index;
+use gdesktop::storage;
+
+/// Список файлов прерванного скана считаем свежим сутки.
+const SCAN_LIST_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Индексирует указанные папки (файловый скан + сохранение снимка индекса).
+pub(super) fn index_folders(
+    dir: &std::path::Path,
+    roots: &[String],
+    progress: &gdesktop::indexer::ScanProgress,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    // По умолчанию — потоковая индексация в Tantivy: в памяти только метаданные,
+    // без накопления текстов миллионов документов (иначе на 5 млн файлов
+    // процесс разрастался до десятков гигабайт и останавливался).
+    if gdesktop::search::tantivy_engine::enabled() {
+        let summary =
+            gdesktop::indexer::streaming::index_folders_streaming(dir, roots, progress, cancel)?;
+        return Ok(summary.message());
+    }
+    use gdesktop::indexer::{self, ScanConfig};
+
+    // Межпроцессная блокировка: watch/CLI index не должны писаться параллельно.
+    let _lock = storage::IndexLock::try_acquire(dir)
+        .map_err(|e| format!("не удалось заблокировать индекс: {e}"))?
+        .ok_or("индекс занят другим процессом (index/watch)")?;
+
+    let paths: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
+    let config = ScanConfig::with_defaults(paths);
+    let previous = match storage::load_outcome(dir) {
+        storage::LoadOutcome::Loaded(docs) => docs,
+        storage::LoadOutcome::Missing => Vec::new(),
+        storage::LoadOutcome::Corrupt(msg) => {
+            return Err(format!("индекс повреждён: {msg}"));
+        }
+    };
+
+    // Обход дерева — самая долгая часть на сетевом диске. Список прерванного скана
+    // сохраняем, чтобы следующий запуск не начинал обход с нуля.
+    let files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
+        Some(files) => {
+            gdesktop::mem::debug(&format!(
+                "gui: список скана из кэша, {} файлов",
+                files.len()
+            ));
+            files
+        }
+        None => {
+            let crawl = indexer::crawl_candidates(&config, progress, Some(cancel));
+            if crawl.cancelled {
+                return Ok(
+                    "Индексация остановлена: обход папок не завершён, индекс не изменён"
+                        .to_string(),
+                );
+            }
+            if let Err(e) = storage::save_scan_list(dir, roots, &crawl.files) {
+                eprintln!("не удалось сохранить список файлов скана: {e}");
+            }
+            crawl.files
+        }
+    };
+
+    // Разбор: каждый готовый кусок сразу дописываем в журнал. Полный index.bin
+    // на каждом шаге переписывать нельзя — на 5 млн файлов это гигабайты, и
+    // сохранение начинает занимать больше времени, чем сам разбор.
+    let mut appended = 0usize;
+    let report = indexer::scan_incremental_list(
+        &config,
+        files,
+        &previous,
+        progress,
+        Some(cancel),
+        &mut |batch| {
+            match storage::append_documents(dir, batch) {
+                Ok(()) => appended += batch.len(),
+                Err(e) => eprintln!("не удалось записать журнал скана: {e}"),
+            }
+            true
+        },
+    );
+
+    let reused = report.reused;
+    if report.cancelled {
+        // Журнал уже на диске: следующий запуск продолжит с этого места,
+        // ничего перезаписывать не нужно.
+        return Ok(format!(
+            "Индексация приостановлена, в журнал добавлено {appended} документов · переиспользовано {reused}"
+        ));
+    }
+    let documents = storage::merge_scanned(report.documents, previous);
+    gdesktop::mem::debug("gui: после merge");
+    storage::save(dir, &documents).map_err(|e| format!("не удалось сохранить индекс: {e}"))?;
+    gdesktop::mem::debug("gui: после save(index.bin)");
+    let total_docs = documents.len();
+    if !gdesktop::search::tantivy_engine::enabled() {
+        let snapshot = Index::build(documents);
+        gdesktop::mem::debug("gui: после Index::build");
+        storage::save_index(dir, &snapshot)
+            .map_err(|e| format!("не удалось сохранить снимок: {e}"))?;
+        gdesktop::mem::debug("gui: после save_index(postings.bin)");
+    }
+    // Проход завершён: список файлов больше не нужен, следующий скан обойдёт заново.
+    storage::clear_scan_list(dir);
+    let mut msg = format!("Индекс: {total_docs} документов (готово), переиспользовано {reused}");
+    if report.content_budget_exhausted {
+        msg.push_str(&format!(
+            " · бюджет текста исчерпан ({} МБ): часть файлов только по имени \
+             (GDESKTOP_CONTENT_BUDGET_MB)",
+            gdesktop::indexer::default_content_budget() / (1024 * 1024)
+        ));
+    }
+    if report.documents_capped {
+        msg.push_str(&format!(
+            " · достигнут лимит документов {} (GDESKTOP_MAX_DOCUMENTS)",
+            gdesktop::indexer::default_max_documents()
+        ));
+    }
+    Ok(msg)
+}

@@ -1,0 +1,1483 @@
+//! Дисковый поисковый движок на Tantivy (P2-5).
+//!
+//! Индекс и тексты документов лежат на диске (mmap), поэтому RAM не растёт
+//! пропорционально корпусу. Включается переменной `GDESKTOP_ENGINE=tantivy`;
+//! `GDESKTOP_ENGINE=legacy` оставляет прежний движок.
+//!
+//! Индекс хранится в `<index>/tantivy`, манифест путей — `<index>/tantivy_manifest.json`.
+//! Для поиска используются те же разобранные запросы/стемминг, что и в старом движке:
+//! термины индексируются стеммером Snowball, части слова ищутся префиксом.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use tantivy::collector::{Count, TopDocs};
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur, PhraseQuery, Query,
+    TermQuery,
+};
+use tantivy::schema::{
+    Field, IndexRecordOption, Schema, TantivyDocument, TextFieldIndexing, TextOptions, Value as _,
+};
+use tantivy::tokenizer::{TokenStream, Tokenizer};
+use tantivy::{Index, IndexReader, TantivyError, Term};
+
+use crate::core::{Category, Document};
+use crate::search::advanced::{self, Expr as AdvExpr, Field as AdvField};
+use crate::search::query::parse as parse_query;
+use crate::search::{SearchHit, SearchOptions};
+
+const TOKENIZER: &str = "gdesktop";
+const SCHEMA_VERSION: u32 = 1;
+const MANIFEST_FILE: &str = "tantivy_manifest.bin";
+const MANIFEST_JSON: &str = "tantivy_manifest.json";
+const HASHES_FILE: &str = "tantivy_hashes.bin";
+const DIR_NAME: &str = "tantivy";
+
+/// Включён ли Tantivy: по умолчанию да; `GDESKTOP_ENGINE=legacy` — прежний движок.
+/// В unit-тестах библиотеки дисковый движок не включаем (быстрее и без временных
+/// Tantivy-каталогов); интеграционные тесты и приложение работают с ним.
+fn engine_enabled(env_value: Option<&str>, built_with_test_cfg: bool) -> bool {
+    match env_value {
+        Some("legacy") | Some("old") | Some("off") => false,
+        Some("tantivy") | Some("new") | Some("on") => true,
+        _ => !built_with_test_cfg,
+    }
+}
+
+pub fn enabled() -> bool {
+    let raw = std::env::var("GDESKTOP_ENGINE").ok();
+    engine_enabled(raw.as_deref(), cfg!(test))
+}
+
+/// `<index>/tantivy`.
+fn index_path(dir: &Path) -> PathBuf {
+    dir.join(DIR_NAME)
+}
+
+fn manifest_path(dir: &Path) -> PathBuf {
+    dir.join(MANIFEST_FILE)
+}
+
+/// FNV-1a 64: ключ документа (стабилен между запусками).
+fn doc_key(path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn ext_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn category_from_xml(value: &str) -> Category {
+    match value {
+        "email" => Category::Email,
+        "web" => Category::Web,
+        "chat" => Category::Chat,
+        "contact" => Category::Contact,
+        "calendar" => Category::Calendar,
+        "task" => Category::Task,
+        "note" => Category::Note,
+        "journal" => Category::Journal,
+        _ => Category::File,
+    }
+}
+
+/// Поля индекса.
+#[derive(Clone, Copy)]
+struct Fields {
+    key: Field,
+    path: Field,
+    path_lc: Field,
+    name: Field,
+    title: Field,
+    content: Field,
+    ext: Field,
+    category: Field,
+    hash: Option<Field>,
+    size: Field,
+    mtime: Field,
+}
+
+fn build_schema() -> (Schema, Fields) {
+    let text = TextOptions::default()
+        .set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(TOKENIZER)
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        )
+        .set_stored();
+    let mut b = Schema::builder();
+    let key = b.add_text_field("key", tantivy::schema::STRING | tantivy::schema::STORED);
+    let path = b.add_text_field("path", text.clone());
+    let path_lc = b.add_text_field("path_lc", tantivy::schema::STRING);
+    let name = b.add_text_field("name", text.clone());
+    let title = b.add_text_field("title", text.clone());
+    let content = b.add_text_field("content", text);
+    let ext = b.add_text_field("ext", tantivy::schema::STRING);
+    let category = b.add_text_field("category", tantivy::schema::STRING);
+    let hash = b.add_u64_field("hash", tantivy::schema::FAST | tantivy::schema::STORED);
+    let size = b.add_u64_field("size", tantivy::schema::FAST | tantivy::schema::STORED);
+    let mtime = b.add_i64_field("mtime", tantivy::schema::FAST | tantivy::schema::STORED);
+    let schema = b.build();
+    (
+        schema,
+        Fields {
+            key,
+            path,
+            path_lc,
+            name,
+            title,
+            content,
+            ext,
+            category,
+            hash: Some(hash),
+            size,
+            mtime,
+        },
+    )
+}
+
+impl Fields {
+    /// Достаёт поля из схемы открытого индекса (а не из «свежей» схемы).
+    fn from_schema(schema: &Schema) -> Option<Self> {
+        let f = |name: &str| schema.get_field(name).ok();
+        Some(Self {
+            key: f("key")?,
+            path: f("path")?,
+            path_lc: f("path_lc")?,
+            name: f("name")?,
+            title: f("title")?,
+            content: f("content")?,
+            ext: f("ext")?,
+            category: f("category")?,
+            hash: schema.get_field("hash").ok(),
+            size: f("size")?,
+            mtime: f("mtime")?,
+        })
+    }
+}
+
+/// Токенизатор: наш `tokenize` + Snowball, с байтовыми смещениями для сниппетов.
+#[derive(Clone, Default)]
+struct GdTokenizer;
+
+struct GdTokenStream {
+    tokens: Vec<tantivy::tokenizer::Token>,
+    cursor: usize,
+}
+
+impl Tokenizer for GdTokenizer {
+    type TokenStream<'a> = GdTokenStream;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        let mut tokens = Vec::new();
+        let mut position = 0usize;
+        let mut start: Option<usize> = None;
+        let mut push = |from: usize, to: usize, position: &mut usize| {
+            let raw = &text[from..to];
+            if raw.is_empty() {
+                return;
+            }
+            let lowered = crate::tokenizer::lowercase(raw);
+            let term = crate::tokenizer::stem(&lowered);
+            if term.is_empty() {
+                return;
+            }
+            tokens.push(tantivy::tokenizer::Token {
+                offset_from: from,
+                offset_to: to,
+                position: *position,
+                text: term,
+                position_length: 1,
+            });
+            *position += 1;
+        };
+        for (idx, ch) in text.char_indices() {
+            if crate::tokenizer::is_word_char(ch) {
+                start.get_or_insert(idx);
+            } else if let Some(from) = start.take() {
+                push(from, idx, &mut position);
+            }
+        }
+        if let Some(from) = start {
+            push(from, text.len(), &mut position);
+        }
+        GdTokenStream { tokens, cursor: 0 }
+    }
+}
+
+impl TokenStream for GdTokenStream {
+    fn advance(&mut self) -> bool {
+        if self.cursor < self.tokens.len() {
+            self.cursor += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn token(&self) -> &tantivy::tokenizer::Token {
+        &self.tokens[self.cursor - 1]
+    }
+
+    fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
+        &mut self.tokens[self.cursor - 1]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Meta {
+    key: String,
+    path: String,
+    file_name: String,
+    title: String,
+    category: String,
+    size: u64,
+    mtime: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Manifest {
+    schema: u32,
+    docs: Vec<Meta>,
+}
+
+/// Открытый Tantivy-индекс.
+pub struct TantivyEngine {
+    reader: IndexReader,
+    fields: Fields,
+    dir: PathBuf,
+}
+
+impl TantivyEngine {
+    /// Открывает индекс; `None`, если индекса ещё нет или схема не подходит.
+    /// Манифест при старте не читается — на 5 млн документов это гигабайты JSON.
+    pub fn open(dir: &Path) -> Option<Self> {
+        let path = index_path(dir);
+        if !path.join("meta.json").exists() {
+            return None;
+        }
+        let index = Index::open_in_dir(&path).ok()?;
+        register_tokenizer(&index);
+        let fields = Fields::from_schema(&index.schema())?;
+        let reader = index.reader().ok()?;
+        Some(Self {
+            reader,
+            fields,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.reader.searcher().num_docs() as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Пути документов (только когда реально нужны, например для статуса папок).
+    pub fn all_paths(&self) -> Vec<String> {
+        load_manifest(&self.dir)
+            .map(|m| m.docs.into_iter().map(|d| d.path).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn search(&self, query: &str, opts: &SearchOptions) -> Vec<SearchHit> {
+        self.search_with_total(query, opts).0
+    }
+
+    pub fn search_with_total(&self, query: &str, opts: &SearchOptions) -> (Vec<SearchHit>, usize) {
+        let (hits, total) = self.try_search(query, opts).unwrap_or_else(|e| {
+            eprintln!("tantivy: ошибка поиска: {e}");
+            (Vec::new(), 0)
+        });
+        (hits, total)
+    }
+
+    fn try_search(
+        &self,
+        query: &str,
+        opts: &SearchOptions,
+    ) -> Result<(Vec<SearchHit>, usize), TantivyError> {
+        let searcher = self.reader.searcher();
+        let pq = parse_query(query);
+        // Расширенный синтаксис (И/ИЛИ/НЕ, кавычки, операторы) — по настройке.
+        let advanced = opts.advanced.then(|| crate::search::advanced::parse(query));
+        let limit = opts.limit.max(1);
+        // Небольшой запас: после схлопывания копий/версий должно остаться limit строк,
+        // но 4x заставляло декодировать сотни лишних больших документов с их текстом.
+        let over_fetch = limit + limit / 4 + 10;
+        let collector = (TopDocs::with_limit(over_fetch), Count);
+        let exact = match &advanced {
+            Some(expr) => self.build_advanced(expr, false),
+            None => self.build_query(&pq, false),
+        };
+        let mut result = searcher.search(&*exact, &collector)?;
+        // Часть слова («Доброква» → «Доброквашин»): если точных терминов нет,
+        // повторяем запрос с префиксным раскрытием (дороже, поэтому только fallback).
+        let has_positive = match &advanced {
+            Some(expr) => !expr.is_empty(),
+            None => pq.has_positive(),
+        };
+        if result.1 == 0 && has_positive {
+            let prefixed = match &advanced {
+                Some(expr) => self.build_advanced(expr, true),
+                None => self.build_query(&pq, true),
+            };
+            result = searcher.search(&*prefixed, &collector)?;
+        }
+        // Подсветка: для расширенного запроса — слова из дерева условий.
+        let highlight = match &advanced {
+            Some(expr) => advanced_highlight(expr),
+            None => pq.clone(),
+        };
+        let (top, total) = result;
+        // Достаём документы и сниппеты параллельно: чтение и декомпрессия
+        // сохранённого содержимого — самая дорогая часть выдачи на больших текстах.
+        let fields = self.fields;
+        let raw: Vec<(SearchHit, u64)> = top
+            .into_par_iter()
+            .map(|(score, addr)| -> Result<(SearchHit, u64), TantivyError> {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                let get = |f: Field| {
+                    doc.get_first(f)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let path = get(fields.path);
+                let name = get(fields.name);
+                let title = get(fields.title);
+                let content = get(fields.content);
+                let category = category_from_xml(&get(fields.category));
+                let hash = fields
+                    .hash
+                    .and_then(|f| doc.get_first(f))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let size = doc
+                    .get_first(fields.size)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let mtime = doc
+                    .get_first(fields.mtime)
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let (snippet_plain, snippet_highlight) = make_snippet(&content, &highlight);
+                Ok((
+                    SearchHit {
+                        id: u64::from(addr.doc_id),
+                        path,
+                        file_name: name.clone(),
+                        title: if title.is_empty() { name } else { title },
+                        category,
+                        mtime_ms: mtime,
+                        size,
+                        score: f64::from(score),
+                        snippet: snippet_plain.clone(),
+                        copies: 1,
+                        duplicate_paths: Vec::new(),
+                        versions: 1,
+                        version_paths: Vec::new(),
+                        thread: 1,
+                        thread_paths: Vec::new(),
+                        snippet_plain,
+                        snippet_highlight,
+                    },
+                    hash,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut hits = self.group_hits(raw, opts, limit);
+        if opts.ranking == crate::search::Ranking::Recency {
+            hits.sort_by_key(|h| std::cmp::Reverse(h.mtime_ms));
+        }
+        // Порядок по score задан TopDocs; для Recency — по дате изменения.
+        Ok((hits, total))
+    }
+
+    /// Схлопывает копии по хэшу содержимого, версии по имени и цепочки писем —
+    /// как прежний движок, но по уже найденной выборке.
+    fn group_hits(
+        &self,
+        raw: Vec<(SearchHit, u64)>,
+        opts: &SearchOptions,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        const MAX_LINKS: usize = 10;
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
+        let mut by_hash: HashMap<u64, usize> = HashMap::new();
+        let mut by_version: HashMap<String, usize> = HashMap::new();
+        let mut by_thread: HashMap<String, usize> = HashMap::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for (hit, hash) in raw {
+            if !seen_paths.insert(hit.path.clone()) {
+                continue;
+            }
+            let full = hits.len() >= limit;
+            if opts.dedupe_copies
+                && hash != 0
+                && let Some(&idx) = by_hash.get(&hash)
+            {
+                let h = &mut hits[idx];
+                h.copies += 1;
+                if h.duplicate_paths.len() < MAX_LINKS {
+                    h.duplicate_paths.push(hit.path);
+                }
+                continue;
+            }
+            let version_key = if opts.group_versions {
+                crate::search::index::version_group_key(&hit.path, &hit.file_name)
+            } else {
+                None
+            };
+            if let Some(key) = &version_key
+                && let Some(&idx) = by_version.get(key)
+            {
+                let h = &mut hits[idx];
+                h.versions += 1;
+                if h.version_paths.len() < MAX_LINKS {
+                    h.version_paths.push(hit.path);
+                }
+                continue;
+            }
+            let meta = Document {
+                id: 0,
+                path: hit.path.clone(),
+                file_name: hit.file_name.clone(),
+                category: hit.category,
+                size: hit.size,
+                mtime_ms: hit.mtime_ms,
+                title: Some(hit.title.clone()),
+                content: String::new(),
+                email: None,
+            };
+            let thread_key = if opts.group_threads {
+                crate::search::index::thread_group_key(&meta)
+            } else {
+                None
+            };
+            if let Some(key) = &thread_key
+                && let Some(&idx) = by_thread.get(key)
+            {
+                let h = &mut hits[idx];
+                h.thread += 1;
+                if h.thread_paths.len() < MAX_LINKS {
+                    h.thread_paths.push(hit.path);
+                }
+                continue;
+            }
+            if full {
+                continue;
+            }
+            let idx = hits.len();
+            if let Some(key) = version_key {
+                by_version.insert(key, idx);
+            }
+            if let Some(key) = thread_key {
+                by_thread.insert(key, idx);
+            }
+            if hash != 0 && opts.dedupe_copies {
+                by_hash.insert(hash, idx);
+            }
+            hits.push(hit);
+        }
+        hits
+    }
+
+    fn build_query(&self, pq: &crate::search::query::ParsedQuery, prefix: bool) -> Box<dyn Query> {
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let text_fields = [
+            (self.fields.path, 5.0),
+            (self.fields.name, 4.0),
+            (self.fields.title, 3.0),
+            (self.fields.content, 1.0),
+        ];
+        let term_query = |field: Field, term: &str| -> Box<dyn Query> {
+            let t = Term::from_field_text(field, term);
+            if prefix {
+                Box::new(FuzzyTermQuery::new_prefix(t, 0, true))
+            } else {
+                Box::new(TermQuery::new(t, IndexRecordOption::Basic))
+            }
+        };
+        for term in &pq.terms {
+            let mut should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for (field, boost) in text_fields {
+                let q = term_query(field, term);
+                should.push((Occur::Should, Box::new(BoostQuery::new(q, boost))));
+            }
+            clauses.push((Occur::Must, Box::new(BooleanQuery::new(should))));
+        }
+        for phrase in &pq.phrases {
+            if phrase.len() == 1 {
+                let t = Term::from_field_text(self.fields.content, &phrase[0]);
+                clauses.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+                ));
+            } else {
+                let terms: Vec<Term> = phrase
+                    .iter()
+                    .map(|t| Term::from_field_text(self.fields.content, t))
+                    .collect();
+                clauses.push((Occur::Must, Box::new(PhraseQuery::new(terms))));
+            }
+        }
+        for ex in &pq.excludes {
+            let t = Term::from_field_text(self.fields.content, ex);
+            clauses.push((
+                Occur::MustNot,
+                Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+            ));
+        }
+        for filter in &pq.negative_filters {
+            use crate::search::query::NegativeFilter;
+            let clause: Box<dyn Query> = match filter {
+                NegativeFilter::Filetype(ft) => Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.ext, ft.trim_start_matches('.')),
+                    IndexRecordOption::Basic,
+                )),
+                NegativeFilter::Category(category) => Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.category, category),
+                    IndexRecordOption::Basic,
+                )),
+                NegativeFilter::Under(dir) | NegativeFilter::InDir(dir) => {
+                    Box::new(FuzzyTermQuery::new_prefix(
+                        Term::from_field_text(self.fields.path_lc, &dir.to_lowercase()),
+                        0,
+                        true,
+                    ))
+                }
+                NegativeFilter::Site(_) => continue,
+            };
+            clauses.push((Occur::MustNot, clause));
+        }
+        if let Some(ft) = &pq.filetype {
+            let t = Term::from_field_text(self.fields.ext, ft);
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+            ));
+        }
+        if let Some(category) = &pq.category {
+            let t = Term::from_field_text(self.fields.category, category);
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+            ));
+        }
+        if let Some(under) = &pq.under {
+            let t = Term::from_field_text(self.fields.path_lc, &under.to_lowercase());
+            clauses.push((
+                Occur::Must,
+                Box::new(FuzzyTermQuery::new_prefix(t, 0, true)),
+            ));
+        }
+        if let Some(dir) = &pq.in_dir {
+            let t = Term::from_field_text(self.fields.path_lc, &dir.to_lowercase());
+            clauses.push((
+                Occur::Must,
+                Box::new(FuzzyTermQuery::new_prefix(t, 0, true)),
+            ));
+        }
+        if clauses.is_empty() {
+            return Box::new(AllQuery);
+        }
+        Box::new(BooleanQuery::new(clauses))
+    }
+
+    /// Компилирует расширенное дерево условий (`И/ИЛИ/НЕ`, поля, фразы).
+    fn build_advanced(&self, expr: &AdvExpr, prefix: bool) -> Box<dyn Query> {
+        match expr {
+            AdvExpr::Term(word) => self.multi_term(word, prefix),
+            AdvExpr::Phrase { words, strict } => {
+                let terms = stem_words(words);
+                if *strict {
+                    self.content_phrase(&terms, 0)
+                } else {
+                    // Нестрогая фраза: все слова обязательны, порядок любой.
+                    let clauses: Vec<(Occur, Box<dyn Query>)> = words
+                        .iter()
+                        .map(|w| (Occur::Must, self.multi_term(w, prefix)))
+                        .collect();
+                    if clauses.is_empty() {
+                        Box::new(AllQuery)
+                    } else {
+                        Box::new(BooleanQuery::new(clauses))
+                    }
+                }
+            }
+            AdvExpr::Near { words, slop } => {
+                let terms = stem_words(words);
+                self.content_phrase(&terms, *slop)
+            }
+            AdvExpr::Field(field, value) => self.advanced_field(*field, value, prefix),
+            AdvExpr::Under(dir) => {
+                let t = Term::from_field_text(self.fields.path_lc, &dir.to_lowercase());
+                Box::new(FuzzyTermQuery::new_prefix(t, 0, true))
+            }
+            AdvExpr::And(items) => {
+                let clauses: Vec<(Occur, Box<dyn Query>)> = items
+                    .iter()
+                    .filter(|e| !matches!(e, AdvExpr::Nothing))
+                    .map(|e| (Occur::Must, self.build_advanced(e, prefix)))
+                    .collect();
+                if clauses.is_empty() {
+                    Box::new(AllQuery)
+                } else if clauses.len() == 1 {
+                    clauses
+                        .into_iter()
+                        .next()
+                        .map(|(_, q)| q)
+                        .unwrap_or_else(|| Box::new(AllQuery))
+                } else {
+                    Box::new(BooleanQuery::new(clauses))
+                }
+            }
+            AdvExpr::Or(items) => {
+                let clauses: Vec<(Occur, Box<dyn Query>)> = items
+                    .iter()
+                    .filter(|e| !matches!(e, AdvExpr::Nothing))
+                    .map(|e| (Occur::Should, self.build_advanced(e, prefix)))
+                    .collect();
+                if clauses.is_empty() {
+                    Box::new(EmptyQuery)
+                } else if clauses.len() == 1 {
+                    clauses
+                        .into_iter()
+                        .next()
+                        .map(|(_, q)| q)
+                        .unwrap_or_else(|| Box::new(EmptyQuery))
+                } else {
+                    Box::new(BooleanQuery::new(clauses))
+                }
+            }
+            AdvExpr::Not(inner) => {
+                let inner = self.build_advanced(inner, prefix);
+                Box::new(BooleanQuery::new(vec![
+                    (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
+                    (Occur::MustNot, inner),
+                ]))
+            }
+            AdvExpr::Nothing => Box::new(EmptyQuery),
+        }
+    }
+
+    /// Слово по всем текстовым полям (путь/имя/заголовок/содержимое).
+    fn multi_term(&self, word: &str, prefix: bool) -> Box<dyn Query> {
+        let terms = stem_words(&[word.to_string()]);
+        if terms.is_empty() {
+            return Box::new(EmptyQuery);
+        }
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for term in &terms {
+            let mut should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for (field, boost) in [
+                (self.fields.path, 5.0),
+                (self.fields.name, 4.0),
+                (self.fields.title, 3.0),
+                (self.fields.content, 1.0),
+            ] {
+                let q = self.term_query(field, term, prefix);
+                should.push((Occur::Should, Box::new(BoostQuery::new(q, boost))));
+            }
+            clauses.push((Occur::Must, Box::new(BooleanQuery::new(should))));
+        }
+        if clauses.len() == 1 {
+            clauses
+                .into_iter()
+                .next()
+                .map(|(_, q)| q)
+                .unwrap_or_else(|| Box::new(EmptyQuery))
+        } else {
+            Box::new(BooleanQuery::new(clauses))
+        }
+    }
+
+    fn term_query(&self, field: Field, term: &str, prefix: bool) -> Box<dyn Query> {
+        let t = Term::from_field_text(field, term);
+        if prefix {
+            Box::new(FuzzyTermQuery::new_prefix(t, 0, true))
+        } else {
+            Box::new(TermQuery::new(t, IndexRecordOption::Basic))
+        }
+    }
+
+    /// Фраза по содержимому; `slop > 0` — для `AROUND(N)`.
+    fn content_phrase(&self, terms: &[String], slop: u32) -> Box<dyn Query> {
+        match terms.len() {
+            0 => Box::new(EmptyQuery),
+            1 => Box::new(TermQuery::new(
+                Term::from_field_text(self.fields.content, &terms[0]),
+                IndexRecordOption::Basic,
+            )),
+            _ => {
+                let terms: Vec<Term> = terms
+                    .iter()
+                    .map(|t| Term::from_field_text(self.fields.content, t))
+                    .collect();
+                let mut phrase = PhraseQuery::new(terms);
+                if slop > 0 {
+                    phrase.set_slop(slop);
+                }
+                Box::new(phrase)
+            }
+        }
+    }
+
+    /// Операторы-поля: `filetype:`, `intitle:`, `inurl:`, `allintext:` и т.п.
+    fn advanced_field(&self, field: AdvField, value: &str, prefix: bool) -> Box<dyn Query> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Box::new(EmptyQuery);
+        }
+        let target = match field {
+            AdvField::Ext => {
+                let t = Term::from_field_text(
+                    self.fields.ext,
+                    value.trim_start_matches('.').to_lowercase().as_str(),
+                );
+                return Box::new(TermQuery::new(t, IndexRecordOption::Basic));
+            }
+            AdvField::Category => {
+                let t = Term::from_field_text(self.fields.category, &value.to_lowercase());
+                return Box::new(TermQuery::new(t, IndexRecordOption::Basic));
+            }
+            // `site:` — для локальных файлов не применим.
+            AdvField::Site => return Box::new(EmptyQuery),
+            AdvField::Name => self.fields.name,
+            AdvField::Path => self.fields.path,
+            AdvField::Content => self.fields.content,
+        };
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for term in stem_words(&[value.to_string()]) {
+            clauses.push((Occur::Must, self.term_query(target, &term, prefix)));
+        }
+        if clauses.is_empty() {
+            Box::new(EmptyQuery)
+        } else if clauses.len() == 1 {
+            clauses
+                .into_iter()
+                .next()
+                .map(|(_, q)| q)
+                .unwrap_or_else(|| Box::new(EmptyQuery))
+        } else {
+            Box::new(BooleanQuery::new(clauses))
+        }
+    }
+}
+
+/// Стеммированные термины слова (пунктуация режется токенизатором).
+fn stem_words(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in words {
+        for token in crate::tokenizer::tokenize_stemmed(word) {
+            // CJK-биграммы позиционно привязаны к первому символу: для фразы
+            // последовательность задают униграммы (как в `query::parse`).
+            if token.term.is_empty() || crate::tokenizer::is_cjk_bigram(&token.term) {
+                continue;
+            }
+            out.push(token.term);
+        }
+    }
+    out
+}
+
+/// Синтетический `ParsedQuery` для подсветки слов расширенного запроса.
+fn advanced_highlight(expr: &AdvExpr) -> crate::search::query::ParsedQuery {
+    let words = advanced::highlight_words(expr);
+    crate::search::query::ParsedQuery {
+        surface: words.clone(),
+        terms: stem_words(&words),
+        ..Default::default()
+    }
+}
+
+fn register_tokenizer(index: &Index) {
+    index.tokenizers().register(TOKENIZER, GdTokenizer);
+}
+
+fn load_manifest(dir: &Path) -> Option<Manifest> {
+    // Потоково, без чтения всего манифеста в промежуточный Vec<u8>.
+    if let Ok(file) = std::fs::File::open(manifest_path(dir))
+        && let Ok(manifest) =
+            bincode::deserialize_from::<_, Manifest>(std::io::BufReader::new(file))
+    {
+        return Some(manifest);
+    }
+    // Совместимость с первым прототипом (JSON-манифест): разбираем потоково.
+    let file = std::fs::File::open(dir.join(MANIFEST_JSON)).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+fn save_manifest(dir: &Path, manifest: &Manifest) -> Result<(), String> {
+    let target = manifest_path(dir);
+    let tmp = target.with_extension("bin.tmp");
+    {
+        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        bincode::serialize_into(&mut writer, manifest).map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(dir.join(MANIFEST_JSON));
+    Ok(())
+}
+
+fn load_hashes(dir: &Path) -> Option<HashMap<String, u64>> {
+    let file = std::fs::File::open(dir.join(HASHES_FILE)).ok()?;
+    bincode::deserialize_from::<_, HashMap<String, u64>>(std::io::BufReader::new(file)).ok()
+}
+
+fn save_hashes(dir: &Path, hashes: &HashMap<String, u64>) -> Result<(), String> {
+    let target = dir.join(HASHES_FILE);
+    let tmp = target.with_extension("bin.tmp");
+    {
+        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        bincode::serialize_into(&mut writer, hashes).map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())
+}
+
+fn content_hash(doc: &Document) -> u64 {
+    if doc.content.trim().is_empty() {
+        0
+    } else {
+        crate::search::index::content_hash(&doc.content)
+    }
+}
+
+/// Создаёт или обновляет индекс. `reset` — полная переиндексация (удалить всё).
+pub fn update(dir: &Path, docs: &[Document], reset: bool) -> Result<(), String> {
+    let path = index_path(dir);
+    let mut old = load_manifest(dir).unwrap_or_default();
+    let existing = Index::open_in_dir(&path).ok();
+    let compatible = existing
+        .as_ref()
+        .and_then(|index| Fields::from_schema(&index.schema()))
+        .is_some();
+    let reset = reset || existing.is_none() || !compatible;
+    if reset {
+        let _ = std::fs::remove_dir_all(&path);
+        old = Manifest::default();
+    }
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let index = if reset {
+        let (schema, _) = build_schema();
+        Index::create_in_dir(&path, schema).map_err(|e| e.to_string())?
+    } else {
+        existing.ok_or("индекс не открылся")?
+    };
+    let fields = Fields::from_schema(&index.schema()).ok_or("несовместимая схема индекса")?;
+    register_tokenizer(&index);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    let mut writer = index
+        .writer_with_num_threads(threads, 256 * 1024 * 1024)
+        .map_err(|e| e.to_string())?;
+    if reset {
+        writer.delete_all_documents().map_err(|e| e.to_string())?;
+    }
+    let old_by_key: HashMap<&str, &Meta> = old.docs.iter().map(|m| (m.key.as_str(), m)).collect();
+    let old_hashes = load_hashes(dir);
+    let force_cad = old_hashes.is_none();
+    let mut new_hashes: HashMap<String, u64> = HashMap::with_capacity(docs.len());
+    let active: HashSet<String> = docs.iter().map(|d| doc_key(&d.path)).collect();
+    if !reset {
+        for m in &old.docs {
+            if !active.contains(&m.key) {
+                writer.delete_term(Term::from_field_text(fields.key, &m.key));
+            }
+        }
+    }
+    let mut manifest = Manifest {
+        schema: SCHEMA_VERSION,
+        docs: Vec::with_capacity(docs.len()),
+    };
+    for doc in docs {
+        let key = doc_key(&doc.path);
+        // Хэш содержимого — дорогой (весь текст документа). Если файл не менялся
+        // (mtime+size те же), берём прежний хэш: иначе каждое сохранение индекса
+        // заново хэшировало бы миллионы документов.
+        let hash = match (
+            old_by_key.get(key.as_str()),
+            old_hashes.as_ref().and_then(|h| h.get(&key)).copied(),
+        ) {
+            (Some(meta), Some(hash)) if meta.mtime == doc.mtime_ms && meta.size == doc.size => hash,
+            _ => content_hash(doc),
+        };
+        new_hashes.insert(key.clone(), hash);
+        let hash_ok = old_hashes
+            .as_ref()
+            .is_none_or(|h| h.get(&key) == Some(&hash));
+        let unchanged = !reset
+            && !(force_cad && is_cad(&doc.file_name))
+            && hash_ok
+            && old_by_key
+                .get(key.as_str())
+                .is_some_and(|m| m.mtime == doc.mtime_ms && m.size == doc.size);
+        manifest.docs.push(Meta {
+            key: key.clone(),
+            path: doc.path.clone(),
+            file_name: doc.file_name.clone(),
+            title: doc.title.clone().unwrap_or_default(),
+            category: doc.category.as_xml_str().to_string(),
+            size: doc.size,
+            mtime: doc.mtime_ms,
+        });
+        if unchanged {
+            continue;
+        }
+        if !reset {
+            writer.delete_term(Term::from_field_text(fields.key, &key));
+        }
+        let mut td = TantivyDocument::default();
+        td.add_text(fields.key, &key);
+        td.add_text(fields.path, &doc.path);
+        td.add_text(fields.path_lc, doc.path.to_lowercase());
+        td.add_text(fields.name, &doc.file_name);
+        td.add_text(fields.title, doc.title.as_deref().unwrap_or(""));
+        td.add_text(fields.content, &doc.content);
+        td.add_text(fields.ext, ext_of(&doc.file_name));
+        td.add_text(fields.category, doc.category.as_xml_str());
+        if let Some(hash_field) = fields.hash {
+            td.add_u64(hash_field, hash);
+        }
+        td.add_u64(fields.size, doc.size);
+        td.add_i64(fields.mtime, doc.mtime_ms);
+        writer.add_document(td).map_err(|e| e.to_string())?;
+    }
+    writer.commit().map_err(|e| e.to_string())?;
+    drop(writer);
+    save_manifest(dir, &manifest)?;
+    save_hashes(dir, &new_hashes)?;
+    Ok(())
+}
+
+fn is_cad(name: &str) -> bool {
+    matches!(ext_of(name).as_str(), "dwg" | "dxf")
+}
+
+/// Хэш содержимого документа (0 — пустое содержимое).
+pub fn document_hash(doc: &Document) -> u64 {
+    content_hash(doc)
+}
+
+/// Потоковый писатель Tantivy: документы добавляются порциями и коммитятся,
+/// без загрузки всех документов в память (важно для миллионов файлов).
+pub struct StreamWriter {
+    writer: tantivy::IndexWriter,
+    fields: Fields,
+    dir: PathBuf,
+}
+
+impl StreamWriter {
+    /// Открывает существующий совместимый индекс или создаёт новый.
+    pub fn open_or_create(dir: &Path) -> Result<Self, String> {
+        let path = index_path(dir);
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        let index = match Index::open_in_dir(&path) {
+            Ok(index) if Fields::from_schema(&index.schema()).is_some() => index,
+            _ => {
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+                let (schema, _) = build_schema();
+                Index::create_in_dir(&path, schema).map_err(|e| e.to_string())?
+            }
+        };
+        let fields = Fields::from_schema(&index.schema()).ok_or("несовместимая схема индекса")?;
+        register_tokenizer(&index);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(2);
+        let writer = index
+            .writer_with_num_threads(threads, 256 * 1024 * 1024)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            writer,
+            fields,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Добавляет или заменяет документы (по ключу пути) с их хэшами.
+    pub fn upsert(&mut self, docs: &[(Document, u64)]) -> Result<(), String> {
+        for (doc, hash) in docs {
+            let key = doc_key(&doc.path);
+            self.writer
+                .delete_term(Term::from_field_text(self.fields.key, &key));
+            let mut td = TantivyDocument::default();
+            td.add_text(self.fields.key, &key);
+            td.add_text(self.fields.path, &doc.path);
+            td.add_text(self.fields.path_lc, doc.path.to_lowercase());
+            td.add_text(self.fields.name, &doc.file_name);
+            td.add_text(self.fields.title, doc.title.as_deref().unwrap_or(""));
+            td.add_text(self.fields.content, &doc.content);
+            td.add_text(self.fields.ext, ext_of(&doc.file_name));
+            td.add_text(self.fields.category, doc.category.as_xml_str());
+            if let Some(hash_field) = self.fields.hash {
+                td.add_u64(hash_field, *hash);
+            }
+            td.add_u64(self.fields.size, doc.size);
+            td.add_i64(self.fields.mtime, doc.mtime_ms);
+            self.writer.add_document(td).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Удаляет документы по сырым путям документов (как в `docs_meta`, например
+    /// файлы, пропавшие с диска). Внутри путь хэшируется в ключ `doc_key` — тот же,
+    /// что пишет [`StreamWriter::upsert`]; передавать сюда уже хэшированные ключи нельзя.
+    pub fn delete_keys(&mut self, paths: &[String]) -> Result<(), String> {
+        for path in paths {
+            let key = doc_key(path);
+            self.writer
+                .delete_term(Term::from_field_text(self.fields.key, &key));
+        }
+        Ok(())
+    }
+
+    /// Фиксирует порцию на диске — изменения сразу видны поиску.
+    pub fn commit(&mut self) -> Result<(), String> {
+        self.writer.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// Метаданные из старого манифеста + хэшей (миграция на `docs_meta.bin`).
+pub fn export_legacy_meta(dir: &Path) -> Vec<crate::storage::DocMeta> {
+    let manifest = load_manifest(dir).unwrap_or_default();
+    let hashes = load_hashes(dir).unwrap_or_default();
+    manifest
+        .docs
+        .into_iter()
+        .map(|m| crate::storage::DocMeta {
+            hash: hashes.get(&m.key).copied().unwrap_or(0),
+            path: m.path,
+            file_name: m.file_name,
+            title: m.title,
+            category: m.category,
+            size: m.size,
+            mtime_ms: m.mtime,
+        })
+        .collect()
+}
+
+/// Перезаписывает `tantivy_manifest.bin` и `tantivy_hashes.bin` по полной карте
+/// метаданных (потоково, без сборки всех `Meta` в памяти).
+pub fn write_meta_files(dir: &Path, meta: &crate::storage::DocInfoMap) -> Result<(), String> {
+    // Манифест: bincode(Manifest { schema, docs: Vec<Meta> }) = schema + u64 len + Meta...
+    let target = manifest_path(dir);
+    let tmp = target.with_extension("bin.tmp");
+    {
+        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        use std::io::Write as _;
+        // Пишем schema и длину так же, как bincode сериализует Vec.
+        bincode::serialize_into(&mut writer, &SCHEMA_VERSION).map_err(|e| e.to_string())?;
+        writer
+            .write_all(&(meta.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        for (path, m) in meta {
+            let entry = Meta {
+                key: doc_key(path),
+                path: path.clone(),
+                file_name: m.file_name.clone(),
+                title: m.title.clone(),
+                category: m.category.clone(),
+                size: m.size,
+                mtime: m.mtime_ms,
+            };
+            bincode::serialize_into(&mut writer, &entry).map_err(|e| e.to_string())?;
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(dir.join(MANIFEST_JSON));
+
+    // Хэши: bincode(HashMap<String, u64>) = u64 len + (String, u64)...
+    let target = dir.join(HASHES_FILE);
+    let tmp = target.with_extension("bin.tmp");
+    {
+        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        use std::io::Write as _;
+        writer
+            .write_all(&(meta.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        for (path, m) in meta {
+            let key = doc_key(path);
+            bincode::serialize_into(&mut writer, &(key, m.hash)).map_err(|e| e.to_string())?;
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Сниппет вокруг первого вхождения термина запроса (surface-форма).
+fn make_snippet(
+    content: &str,
+    pq: &crate::search::query::ParsedQuery,
+) -> (String, Option<(usize, usize)>) {
+    if content.trim().is_empty() {
+        return (String::new(), None);
+    }
+    let mut terms: Vec<&str> = pq.surface.iter().map(String::as_str).collect();
+    if terms.is_empty() {
+        terms = pq.terms.iter().map(String::as_str).collect();
+    }
+    // Центрируемся на самом длинном термине: «11236» важнее, чем «03».
+    terms.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    let found = find_term_in_content(content, &terms);
+    let (a, b) = match found {
+        Some(v) => v,
+        None => {
+            return (content.chars().take(280).collect(), None);
+        }
+    };
+    // Позиции посчитаны по строке в нижнем регистре; в исходной строке они обязаны
+    // попадать на границы символов (иначе срез паникует).
+    let a = floor_char_boundary(content, a);
+    let b = floor_char_boundary(content, b).max(a);
+    let start = content[..a]
+        .char_indices()
+        .rev()
+        .nth(110)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let end = content[b..]
+        .char_indices()
+        .nth(180)
+        .map(|(i, _)| b + i)
+        .unwrap_or(content.len());
+    let end = floor_char_boundary(content, end).max(start);
+    let snippet = content[start..end].trim().to_string();
+    let shift = content[start..end].len() - content[start..end].trim_start().len();
+    let rel_a = a.saturating_sub(start).saturating_sub(shift);
+    let rel_b = (b - start).saturating_sub(shift);
+    (snippet, Some((rel_a.min(rel_b), rel_b)))
+}
+
+/// Ищет первое вхождение любого термина в тексте, понижая регистр **окнами**
+/// по 64 КБ (а не всей строки целиком): для больших PDF/DWG это экономит
+/// мегабайтные копии на каждый результат. Термины проверяются в переданном
+/// порядке (самый длинный первым) в пределах первого окна с совпадением.
+fn find_term_in_content(content: &str, terms: &[&str]) -> Option<(usize, usize)> {
+    let needles: Vec<String> = terms
+        .iter()
+        .filter(|t| t.chars().count() >= 2)
+        .map(|t| t.to_lowercase())
+        .collect();
+    if needles.is_empty() {
+        return None;
+    }
+    const WINDOW: usize = 64 * 1024;
+    const OVERLAP: usize = 8 * 1024;
+    let mut start = 0usize;
+    loop {
+        let end = floor_char_boundary(content, start + WINDOW);
+        let window = &content[start..end];
+        let lower = window.to_lowercase();
+        // У некоторых букв (İ, ẞ) длина при смене регистра меняется — такое окно
+        // пропускаем (как и раньше весь текст с такой буквой шёл без подсветки).
+        if lower.len() == window.len() {
+            for needle in &needles {
+                if let Some(pos) = lower.find(needle.as_str()) {
+                    return Some((start + pos, start + pos + needle.len()));
+                }
+            }
+        }
+        if end >= content.len() {
+            return None;
+        }
+        start = floor_char_boundary(content, (end - OVERLAP).max(start + 1));
+    }
+}
+
+/// Ближайшая граница символа `<= index` (в байтах).
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_selection_can_be_injected_explicitly_in_tests() {
+        assert!(
+            !engine_enabled(None, true),
+            "по умолчанию в unit-тестах legacy"
+        );
+        assert!(
+            engine_enabled(None, false),
+            "в обычной сборке Tantivy включён"
+        );
+        assert!(
+            engine_enabled(Some("tantivy"), true),
+            "явное включение в тестах"
+        );
+        assert!(engine_enabled(Some("on"), true));
+        assert!(!engine_enabled(Some("legacy"), false));
+        assert!(!engine_enabled(Some("off"), true));
+    }
+
+    #[test]
+    fn snippet_finds_term_beyond_first_window() {
+        // Текст длиннее окна поиска (64 КБ): термин находится в следующих окнах.
+        let mut content = "x ".repeat(50_000);
+        content.push_str("иголка в стоге");
+        let pq = parse_query("иголка");
+        let (snippet, highlight) = make_snippet(&content, &pq);
+        assert!(snippet.contains("иголка"), "сниппет: {snippet}");
+        assert!(highlight.is_some(), "подсветка найдена");
+    }
+
+    #[test]
+    fn snippet_centers_on_numeric_value() {
+        let content = format!("{} -11236.03 {}", "x ".repeat(300), "y ".repeat(300));
+        let pq = parse_query("-11236,03");
+        let (snippet, highlight) = make_snippet(&content, &pq);
+        assert!(snippet.contains("11236"), "сниппет: {snippet}");
+        let (a, b) = highlight.expect("подсветка");
+        assert!(snippet.is_char_boundary(a) && snippet.is_char_boundary(b));
+        assert!(
+            snippet[a..b].contains("11236"),
+            "подсветка {}..{} = {:?}",
+            a,
+            b,
+            &snippet[a..b]
+        );
+    }
+
+    #[test]
+    fn snippet_does_not_panic_on_case_mapping_length_change() {
+        // «ẞ» занимает 3 байта, «ß» — 2; «İ» наоборот растёт. Итоговая длина
+        // строки в нижнем регистре совпадает, но границы символов смещаются.
+        let pq = parse_query("ẞx");
+        let (snippet, highlight) = make_snippet("ẞİx и ещё текст", &pq);
+        assert!(!snippet.is_empty());
+        if let Some((a, b)) = highlight {
+            assert!(snippet.is_char_boundary(a) && snippet.is_char_boundary(b));
+        }
+    }
+
+    #[test]
+    fn tokenizer_stems_and_keeps_offsets() {
+        let mut t = GdTokenizer;
+        let mut stream = t.token_stream("Проектирование отчёта");
+        let mut terms = Vec::new();
+        while stream.advance() {
+            terms.push(stream.token().text.clone());
+        }
+        assert!(!terms.is_empty());
+        assert!(terms.iter().all(|t| !t.is_empty()));
+    }
+
+    #[test]
+    fn repeated_update_does_not_duplicate_documents() {
+        let dir = std::env::temp_dir().join("gdesktop_tantivy_update");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = Document {
+            id: 0,
+            path: "C:\\docs\\note.txt".into(),
+            file_name: "note.txt".into(),
+            category: Category::Text,
+            size: 10,
+            mtime_ms: 1,
+            title: Some("note".into()),
+            content: "уникальноезначение 42".into(),
+            email: None,
+        };
+        update(&dir, std::slice::from_ref(&doc), true).unwrap();
+        update(&dir, std::slice::from_ref(&doc), false).unwrap();
+        let engine = TantivyEngine::open(&dir).expect("индекс открыт");
+        assert_eq!(engine.len(), 1, "документ не должен дублироваться");
+        let (hits, _) = engine.search_with_total("уникальноезначение", &SearchOptions::default());
+        assert_eq!(hits.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_writer_upserts_deletes_and_writes_meta_files() {
+        let dir = std::env::temp_dir().join("gdesktop_tantivy_stream");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = Document {
+            id: 0,
+            path: "C:\\docs\\stream.txt".into(),
+            file_name: "stream.txt".into(),
+            category: Category::Text,
+            size: 12,
+            mtime_ms: 5,
+            title: None,
+            content: "потоковыйдокумент".into(),
+            email: None,
+        };
+        let hash = document_hash(&doc);
+        let mut writer = StreamWriter::open_or_create(&dir).expect("writer");
+        writer.upsert(&[(doc.clone(), hash)]).unwrap();
+        writer.commit().unwrap();
+        let engine = TantivyEngine::open(&dir).expect("индекс открыт");
+        assert_eq!(engine.len(), 1);
+        assert_eq!(
+            engine
+                .search("потоковыйдокумент", &SearchOptions::default())
+                .len(),
+            1
+        );
+
+        let mut meta = crate::storage::DocInfoMap::new();
+        meta.insert(
+            doc.path.clone(),
+            crate::storage::DocInfo::from_document(&doc, hash),
+        );
+        write_meta_files(&dir, &meta).unwrap();
+        let manifest = load_manifest(&dir).expect("манифест");
+        assert_eq!(manifest.docs.len(), 1);
+        assert_eq!(manifest.docs[0].path, doc.path);
+        let hashes = load_hashes(&dir).expect("хэши");
+        assert_eq!(hashes.get(&doc_key(&doc.path)), Some(&hash));
+        let exported = export_legacy_meta(&dir);
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].hash, hash);
+
+        writer.delete_keys(std::slice::from_ref(&doc.path)).unwrap();
+        writer.commit().unwrap();
+        let engine = TantivyEngine::open(&dir).expect("индекс открыт");
+        assert_eq!(engine.len(), 0, "удалённый документ исчез из индекса");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_json_migration_and_bincode_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("gdesktop_manifest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = Manifest {
+            schema: 1,
+            docs: vec![Meta {
+                key: "c:\\a.txt".into(),
+                path: "C:\\a.txt".into(),
+                file_name: "a.txt".into(),
+                title: String::new(),
+                category: "file".into(),
+                size: 3,
+                mtime: 10,
+            }],
+        };
+        std::fs::write(dir.join(MANIFEST_JSON), serde_json::to_vec(&old).unwrap()).unwrap();
+        let migrated = load_manifest(&dir).expect("JSON-манифест читается потоково");
+        assert_eq!(migrated.docs.len(), 1);
+        assert_eq!(migrated.docs[0].path, "C:\\a.txt");
+        save_manifest(&dir, &migrated).unwrap();
+        assert!(
+            !dir.join(MANIFEST_JSON).exists(),
+            "после сохранения JSON-манифест удалён"
+        );
+        let loaded = load_manifest(&dir).expect("bincode-манифест");
+        assert_eq!(loaded.docs.len(), 1);
+        assert_eq!(loaded.docs[0].key, "c:\\a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advanced_syntax_is_applied() {
+        let dir = std::env::temp_dir().join("gdesktop_tantivy_advanced");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = |path: &str, content: &str| Document {
+            id: 0,
+            path: path.into(),
+            file_name: path.rsplit('\\').next().unwrap_or(path).into(),
+            category: Category::Text,
+            size: content.len() as u64,
+            mtime_ms: 1,
+            title: None,
+            content: content.into(),
+            email: None,
+        };
+        let docs = vec![
+            doc(
+                "C:\\docs\\Смета на ремонт.docx",
+                "ремонт дороги кино москва смета",
+            ),
+            doc("C:\\docs\\План.dwg", "чертёж дороги план"),
+            doc("C:\\docs\\Отчёт.pdf", "отчёт за год кино"),
+        ];
+        update(&dir, &docs, true).unwrap();
+        let engine = TantivyEngine::open(&dir).expect("индекс открыт");
+        let search = |query: &str| -> Vec<String> {
+            let opts = SearchOptions {
+                advanced: true,
+                ..Default::default()
+            };
+            let mut names: Vec<String> = engine
+                .search(query, &opts)
+                .into_iter()
+                .map(|h| h.file_name)
+                .collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(search("ремонт И дороги"), vec!["Смета на ремонт.docx"], "И");
+        assert_eq!(
+            search("план ИЛИ отчёт"),
+            vec!["Отчёт.pdf", "План.dwg"],
+            "ИЛИ"
+        );
+        assert_eq!(search("кино НЕ москва"), vec!["Отчёт.pdf"], "НЕ");
+        assert_eq!(
+            search(r#""кино москва""#),
+            vec!["Смета на ремонт.docx"],
+            "точная фраза"
+        );
+        assert!(
+            search(r#""москва кино""#).is_empty(),
+            "точная фраза не должна находить обратный порядок"
+        );
+        assert_eq!(
+            search("«москва кино»"),
+            vec!["Смета на ремонт.docx"],
+            "нестрогая фраза — любой порядок"
+        );
+        assert_eq!(search("filetype:dwg"), vec!["План.dwg"], "filetype:");
+        assert_eq!(
+            search("intitle:смета"),
+            vec!["Смета на ремонт.docx"],
+            "intitle:"
+        );
+        assert_eq!(search("inurl:docs").len(), 3, "inurl: — по пути");
+        assert_eq!(
+            search(r#""кино" AROUND(1) "москва""#),
+            vec!["Смета на ремонт.docx"],
+            "AROUND(N)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

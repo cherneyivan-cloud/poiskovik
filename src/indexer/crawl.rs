@@ -1,0 +1,363 @@
+//! Обход дерева каталогов.
+//!
+//! Защита от циклов — симлинки не разворачиваются (`follow_links(false)`).
+//! Исключаемые каталоги — `docs/oracle.md` раздел 2.2 + системные (target, .git).
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+
+/// Опции обхода.
+#[derive(Debug, Clone, Default)]
+pub struct CrawlOptions {
+    /// Имена каталогов (без пути), которые пропускаются целиком.
+    pub skip_dirs: Vec<String>,
+}
+
+/// Является ли имя каталога исключаемым (без учёта регистра).
+fn is_skipped_dir(name: &str, skip_dirs: &[String]) -> bool {
+    skip_dirs.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// Рекурсивно собирает обычные файлы (без симлинков) из корней в детерминированном порядке.
+///
+/// Вложенные корни схлопываются: если задан `C:\` и `C:\Users\me`, второй не обходится
+/// (он и так внутри первого) — в настройках могут быть оба, лишней работы не будет.
+pub fn collect_files(roots: &[PathBuf], opts: &CrawlOptions) -> Vec<PathBuf> {
+    collect_files_limited(roots, opts, usize::MAX).0
+}
+
+/// Как [`collect_files`], но прекращает обход после `max` файлов.
+///
+/// Возвращает `(файлы, обход_прерван)`. Ограничение на лету важно для индексации всего
+/// диска: список из миллионов путей сам по себе занимает гигабайты.
+pub fn collect_files_limited(
+    roots: &[PathBuf],
+    opts: &CrawlOptions,
+    max: usize,
+) -> (Vec<PathBuf>, bool) {
+    let (files, truncated, _) = collect_files_controlled(roots, opts, max, None, None);
+    (files, truncated)
+}
+
+/// Обход с дополнительным контролем: счётчик найденных файлов и флаг отмены.
+///
+/// `discovered` вызывается на каждый найденный файл (прогресс во время долгого обхода
+/// сетевой папки), `cancel` проверяется на каждом шаге — обход прекращается сразу.
+/// Возвращает `(файлы, обход_прерван_лимитом, отменено)`.
+pub fn collect_files_controlled(
+    roots: &[PathBuf],
+    opts: &CrawlOptions,
+    max: usize,
+    discovered: Option<&(dyn Fn() + Sync)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (Vec<PathBuf>, bool, bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
+    let roots = dedupe_nested_roots(roots);
+
+    let found = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let truncated = AtomicBool::new(false);
+    let collected: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let threads = crawl_thread_count(&roots);
+
+    // Явная разделяемая очередь всех каталогов (без рекурсии и без привязки
+    // к верхним подкаталогам): на SMB один поток ждёт round-trip каталога,
+    // поэтому рабочие потоки забирают следующие каталоги из общей очереди.
+    // Замер: 16–32 потока ускоряют обход сетевых корней в 3,8–5,8×.
+    struct QueueState {
+        queue: VecDeque<PathBuf>,
+        active: usize,
+    }
+    let state: Mutex<QueueState> = Mutex::new(QueueState {
+        queue: roots.into_iter().collect(),
+        active: 0,
+    });
+    let cv = Condvar::new();
+
+    let process_dir = |dir: &Path, local: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| -> bool {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for entry in read_dir.flatten() {
+            if stop.load(Ordering::Relaxed) || cancelled() {
+                return false;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // follow_links(false): ссылки/точки монтирования не разворачиваем.
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                let skipped = entry
+                    .file_name()
+                    .to_str()
+                    .map(|name| is_skipped_dir(name, &opts.skip_dirs))
+                    .unwrap_or(false);
+                if !skipped {
+                    subdirs.push(entry.path());
+                }
+            } else if file_type.is_file() {
+                local.push(entry.path());
+                if found.fetch_add(1, Ordering::Relaxed) + 1 >= max as u64 {
+                    truncated.store(true, Ordering::Relaxed);
+                    stop.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                if let Some(bump) = discovered {
+                    bump();
+                }
+            }
+        }
+        true
+    };
+
+    std::thread::scope(|scope| {
+        let stop_ref = &stop;
+        let cancelled_ref = &cancelled;
+        for _ in 0..threads {
+            let state = &state;
+            let cv = &cv;
+            let collected = &collected;
+            let process_dir = &process_dir;
+            scope.spawn(move || {
+                let mut local: Vec<PathBuf> = Vec::new();
+                let mut subdirs: Vec<PathBuf> = Vec::new();
+                loop {
+                    let dir = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if stop_ref.load(Ordering::Relaxed) || cancelled_ref() {
+                                break None;
+                            }
+                            if let Some(dir) = st.queue.pop_back() {
+                                st.active += 1;
+                                break Some(dir);
+                            }
+                            if st.active == 0 {
+                                break None;
+                            }
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(dir) = dir else { break };
+                    let ok = process_dir(&dir, &mut local, &mut subdirs);
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        for sub in subdirs.drain(..) {
+                            st.queue.push_back(sub);
+                        }
+                        st.active = st.active.saturating_sub(1);
+                        cv.notify_all();
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !local.is_empty() {
+                    collected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local);
+                }
+            });
+        }
+    });
+
+    let mut files = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    if cancelled() {
+        return (Vec::new(), false, true);
+    }
+    files.sort();
+    files.dedup();
+    if files.len() > max {
+        files.truncate(max);
+        truncated.store(true, Ordering::Relaxed);
+    }
+    (files, truncated.load(Ordering::Relaxed), false)
+}
+
+/// Число потоков обхода: для сетевых/удалённых корней 8–32 (SMB упирается в
+/// задержку round-trip каталога), для локальных дисков — умеренно, чтобы
+/// не создавать лишнюю нагрузку на планировщик. Переопределяется
+/// `GDESKTOP_CRAWL_THREADS`.
+fn crawl_thread_count(roots: &[PathBuf]) -> usize {
+    if let Some(n) = std::env::var("GDESKTOP_CRAWL_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+    {
+        return n.min(128);
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        const DRIVE_REMOTE: u32 = 4;
+        let remote = roots.iter().any(|root| {
+            let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: wide — валидная NUL-терминированная UTF-16 строка на время вызова.
+            (unsafe { GetDriveTypeW(wide.as_ptr()) }) == DRIVE_REMOTE
+        });
+        if remote {
+            return (cores * 2).clamp(8, 32);
+        }
+    }
+    cores.min(8)
+}
+
+/// Убирает корни, вложенные в другие корни (сравнение по компонентам пути).
+fn dedupe_nested_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let inside = roots.iter().any(|other| {
+            other != root
+                && other.components().count() < root.components().count()
+                && path_starts_with(root, other)
+        });
+        if !inside {
+            out.push(root.clone());
+        }
+    }
+    out
+}
+
+/// Начинается ли `path` с компонентов `prefix` (границы каталогов учитываются).
+fn path_starts_with(path: &std::path::Path, prefix: &std::path::Path) -> bool {
+    let mut a = path.components();
+    for b in prefix.components() {
+        match a.next() {
+            Some(c) if component_eq(&c, &b) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn component_eq(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
+    a.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn component_eq(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
+    a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_dirs_case_insensitive() {
+        assert!(is_skipped_dir("AppData", &["appdata".to_string()]));
+        assert!(is_skipped_dir("node_modules", &["node_modules".into()]));
+        assert!(!is_skipped_dir("src", &["node_modules".into()]));
+    }
+
+    #[test]
+    fn nested_roots_are_collapsed() {
+        let roots = vec![
+            PathBuf::from("C:\\"),
+            PathBuf::from("C:\\Users\\me"),
+            PathBuf::from("D:\\Docs"),
+        ];
+        let kept = dedupe_nested_roots(&roots);
+        assert_eq!(kept, vec![PathBuf::from("C:\\"), PathBuf::from("D:\\Docs")]);
+    }
+
+    #[test]
+    fn parallel_queue_skips_dirs_and_keeps_root_files() {
+        let base =
+            std::env::temp_dir().join(format!("gdesktop_crawl_queue_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        for dir in ["", "sub", "sub/deep", "skipme", "sub/skipme"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "a.txt",
+            "sub/b.txt",
+            "sub/deep/d.txt",
+            "skipme/c.txt",
+            "sub/skipme/e.txt",
+        ] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        let opts = CrawlOptions {
+            skip_dirs: vec!["skipme".to_string()],
+        };
+        let (files, truncated, cancelled) =
+            collect_files_controlled(std::slice::from_ref(&root), &opts, usize::MAX, None, None);
+        assert!(!truncated && !cancelled);
+        let rel: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(rel, vec!["a.txt", "sub/b.txt", "sub/deep/d.txt"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_queue_honours_cancel_max_and_discovered() {
+        let base = std::env::temp_dir().join(format!("gdesktop_crawl_ctrl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..8 {
+            std::fs::write(base.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let opts = CrawlOptions::default();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let (files, _, cancelled) = collect_files_controlled(
+            std::slice::from_ref(&base),
+            &opts,
+            usize::MAX,
+            None,
+            Some(&cancel),
+        );
+        assert!(cancelled && files.is_empty(), "отмена должна вернуть пусто");
+
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let bump = || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        let (files, truncated, cancelled) = collect_files_controlled(
+            std::slice::from_ref(&base),
+            &opts,
+            usize::MAX,
+            Some(&bump),
+            None,
+        );
+        assert!(!truncated && !cancelled);
+        assert_eq!(files.len(), 8);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 8);
+
+        let (files, truncated, cancelled) =
+            collect_files_controlled(std::slice::from_ref(&base), &opts, 3, None, None);
+        assert!(truncated && !cancelled);
+        assert_eq!(files.len(), 3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sibling_roots_are_kept() {
+        let roots = vec![PathBuf::from("C:\\a"), PathBuf::from("C:\\ab")];
+        // `C:\ab` не вложен в `C:\a` — граница компонентов учитывается.
+        assert_eq!(dedupe_nested_roots(&roots).len(), 2);
+    }
+}
