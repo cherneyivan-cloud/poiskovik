@@ -162,12 +162,12 @@ def main() -> int:
                 if candidate.exists():
                     gui_exe = candidate
                     break
-    cli_exe = Path(os.environ.get("GDESKTOP_CLI_EXE", str(ROOT / "target" / "release" / "gdesktop.exe")))
+    cli_exe = Path(os.environ.get("GDESKTOP_CLI_EXE", str(ROOT / "target" / "release" / "poiskovik-cli.exe")))
     if gui_exe is None or not gui_exe.exists():
         print("Нет dist\\poiskovik-*\\poiskovik.exe — соберите пакет (scripts/package.ps1).")
         return 2
     if not cli_exe.exists():
-        print("Нет target\\release\\gdesktop.exe — соберите: cargo build --release --bin gdesktop")
+        print("Нет target\\release\\poiskovik-cli.exe - соберите: cargo build --release --bin poiskovik-cli")
         return 2
     print(f"GUI: {gui_exe}")
     print(f"CLI: {cli_exe}")
@@ -243,7 +243,7 @@ def main() -> int:
                 req = urllib.request.Request(
                     url,
                     method="POST",
-                    headers={"X-Requested-With": "gdesktop-open"},
+                    headers={"X-Requested-With": "poiskovik-open"},
                 )
                 with urllib.request.urlopen(req, timeout=10) as response:
                     body = response.read().decode("utf-8", "replace")

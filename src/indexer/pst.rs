@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn non_pst_is_reported() {
-        let dir = std::env::temp_dir().join("gdesktop_pst_bad");
+        let dir = std::env::temp_dir().join("poiskovik_pst_bad");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.pst");
         std::fs::write(&path, b"not a pst file").unwrap();

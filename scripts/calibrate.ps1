@@ -26,7 +26,7 @@ try {
         -Queries ($queryList -join ',') -Root $Root -Ranking $ranking -Num 100 -Out (Join-Path $repoRoot $Out)
     if ($LASTEXITCODE -ne 0) { throw "oracle failed (is Google Desktop running?)" }
 
-    Write-Host "== compare with gdesktop =="
+    Write-Host "== compare with poiskovik =="
     $cargoArgs = @("run", "--release", "--quiet", "--example", "compare_oracle", "--",
         "--root", $Root, "--oracle", (Join-Path $repoRoot $Out), "--top", "10")
     if ($Recency) { $cargoArgs += "--recency" }

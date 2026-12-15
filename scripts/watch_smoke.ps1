@@ -1,8 +1,8 @@
 ﻿# Живая проверка watcher на Windows: создание, изменение и удаление файла.
 # Запуск: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\watch_smoke.ps1
 $ErrorActionPreference = 'Stop'
-$bin = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release\gdesktop.exe')).Path
-$work = Join-Path $env:TEMP ("gdesktop_watch_smoke_" + [guid]::NewGuid().ToString('N'))
+$bin = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release\poiskovik-cli.exe')).Path
+$work = Join-Path $env:TEMP ("poiskovik_watch_smoke_" + [guid]::NewGuid().ToString('N'))
 $corpus = Join-Path $work 'corpus'
 $index = Join-Path $work 'index'
 New-Item -ItemType Directory -Force $corpus, $index | Out-Null

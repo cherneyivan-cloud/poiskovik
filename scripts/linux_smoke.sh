@@ -3,7 +3,7 @@
 # Запуск: bash scripts/linux_smoke.sh [путь-к-бинарнику]
 set -euo pipefail
 
-BIN="${1:-./target/release/gdesktop}"
+BIN="${1:-./target/release/poiskovik-cli}"
 WORK="$(mktemp -d)"
 CORPUS="$WORK/corpus"
 INDEX="$WORK/index"

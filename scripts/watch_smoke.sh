@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Дымовой тест `gdesktop watch` (Linux/macOS): новый файл должен попасть в индекс.
+# Дымовой тест `poiskovik watch` (Linux/macOS): новый файл должен попасть в индекс.
 # Запуск: bash scripts/watch_smoke.sh [путь-к-бинарнику]
 set -euo pipefail
 
-BIN="${1:-./target/release/gdesktop}"
+BIN="${1:-./target/release/poiskovik-cli}"
 WORK="$(mktemp -d)"
 CORPUS="$WORK/corpus"
 INDEX="$WORK/index"

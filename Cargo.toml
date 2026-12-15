@@ -1,13 +1,13 @@
 [package]
-name = "gdesktop"
-version = "0.2.19"
+name = "poiskovik"
+version = "0.2.20"
 edition = "2024"
 description = "Rust-аналог Google Desktop Search: локальный поиск по файлам диска (CLI + трей)"
 license = "MIT"
-default-run = "gdesktop"
+default-run = "poiskovik-cli"
 
 [[bin]]
-name = "gdesktop"
+name = "poiskovik-cli"
 path = "src/main.rs"
 
 [[bin]]
@@ -19,7 +19,7 @@ required-features = ["gui"]
 gui = ["dep:eframe", "dep:tray-icon", "dep:rdev", "dep:rfd"]
 
 [lib]
-name = "gdesktop"
+name = "poiskovik"
 path = "src/lib.rs"
 
 [dependencies]

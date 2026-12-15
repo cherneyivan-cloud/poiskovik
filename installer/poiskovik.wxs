@@ -8,12 +8,12 @@
       Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="Установлена более новая версия Поисковика." />
     <!-- Иконка приложения в «Программы и компоненты». -->
-    <Icon Id="gdesktopIcon" SourceFile="assets\gdesktop.ico" />
-    <Property Id="ARPPRODUCTICON" Value="gdesktopIcon" />
+    <Icon Id="poiskovikIcon" SourceFile="assets\poiskovik.ico" />
+    <Property Id="ARPPRODUCTICON" Value="poiskovikIcon" />
     <!-- Один файл MSI: кабинет встраивается, внешний cab1.cab не нужен. -->
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="INSTALLFOLDER" Name="gdesktop" />
+      <Directory Id="INSTALLFOLDER" Name="poiskovik" />
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ProgramMenuDir" Name="Поисковик">
@@ -22,7 +22,7 @@
                     Name="Поисковик"
                     Target="[INSTALLFOLDER]poiskovik.exe"
                     WorkingDirectory="INSTALLFOLDER"
-                    Icon="gdesktopIcon" />
+                    Icon="poiskovikIcon" />
           <RemoveFolder Id="ProgramMenuDir" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\Poiskovik" Name="installed"
                          Type="integer" Value="1" KeyPath="yes" />

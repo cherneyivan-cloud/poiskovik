@@ -8,15 +8,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gdesktop::indexer::{ScanConfig, scan};
-use gdesktop::search::{Index, SearchOptions};
+use poiskovik::indexer::{ScanConfig, scan};
+use poiskovik::search::{Index, SearchOptions};
 
 fn main() {
     let n: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(3000);
-    let dir: PathBuf = std::env::temp_dir().join(format!("gdesktop_bench_{}", std::process::id()));
+    let dir: PathBuf = std::env::temp_dir().join(format!("poiskovik_bench_{}", std::process::id()));
 
     fs::create_dir_all(&dir).expect("создать каталог бенча");
     let words = [

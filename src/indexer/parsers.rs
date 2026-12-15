@@ -548,7 +548,7 @@ struct ParserWorker {
 }
 
 /// Исполняемый файл для воркера тяжёлых парсеров. По умолчанию — только
-/// `poiskovik`/`gdesktop` (тестовые и примерные бинарники не реализуют
+/// `poiskovik`/`poiskovik` (тестовые и примерные бинарники не реализуют
 /// `--extract-worker`, для них разбор идёт на месте); можно явно задать
 /// `GDESKTOP_WORKER_EXE`.
 fn worker_exe() -> Option<std::path::PathBuf> {
@@ -560,7 +560,7 @@ fn worker_exe() -> Option<std::path::PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let stem = exe.file_stem()?.to_string_lossy().to_ascii_lowercase();
-    matches!(stem.as_str(), "poiskovik" | "gdesktop").then_some(exe)
+    matches!(stem.as_str(), "poiskovik" | "poiskovik-cli").then_some(exe)
 }
 
 impl ParserWorker {
@@ -2159,7 +2159,7 @@ mod tests {
 
     #[test]
     fn text_file_is_read_verbatim() {
-        let dir = std::env::temp_dir().join("gdesktop_parsers_test");
+        let dir = std::env::temp_dir().join("poiskovik_parsers_test");
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.txt");
         fs::write(&p, "привет мир").unwrap();
@@ -2206,7 +2206,7 @@ mod tests {
     #[test]
     fn docx_extraction() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("gdesktop_docx_test");
+        let dir = std::env::temp_dir().join("poiskovik_docx_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.docx");
         {
@@ -2231,7 +2231,7 @@ mod tests {
 
     #[test]
     fn odf_extraction_reads_content_xml() {
-        let dir = std::env::temp_dir().join("gdesktop_odf_test");
+        let dir = std::env::temp_dir().join("poiskovik_odf_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.odt");
         write_zip(
@@ -2253,7 +2253,7 @@ mod tests {
 
     #[test]
     fn fb2_extraction_skips_binary_blocks() {
-        let dir = std::env::temp_dir().join("gdesktop_fb2_test");
+        let dir = std::env::temp_dir().join("poiskovik_fb2_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("book.fb2");
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><FictionBook><description><title-info><book-title>Тестовая книга</book-title></title-info></description><body><section><p>Глава первая: приключения.</p></section></body><binary id=\"img\" content-type=\"image/png\">QUJDREVGRw==</binary></FictionBook>";
@@ -2267,7 +2267,7 @@ mod tests {
 
     #[test]
     fn epub_extraction_reads_xhtml() {
-        let dir = std::env::temp_dir().join("gdesktop_epub_test");
+        let dir = std::env::temp_dir().join("poiskovik_epub_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("book.epub");
         write_zip(
@@ -2288,7 +2288,7 @@ mod tests {
 
     #[test]
     fn zip_text_entries_respect_total_budget() {
-        let dir = std::env::temp_dir().join("gdesktop_zip_budget_test");
+        let dir = std::env::temp_dir().join("poiskovik_zip_budget_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("budget.zip");
         write_zip(
@@ -2311,7 +2311,7 @@ mod tests {
 
     #[test]
     fn zip_text_entries_are_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_zip_text_test");
+        let dir = std::env::temp_dir().join("poiskovik_zip_text_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.zip");
         write_zip(
@@ -2338,7 +2338,7 @@ mod tests {
 
     #[test]
     fn zip_without_text_is_empty() {
-        let dir = std::env::temp_dir().join("gdesktop_zip_empty_test");
+        let dir = std::env::temp_dir().join("poiskovik_zip_empty_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("b.zip");
         write_zip(&path, &[("img.jpg", "bytes")]);
@@ -2350,7 +2350,7 @@ mod tests {
 
     #[test]
     fn ics_events_are_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_ics_test");
+        let dir = std::env::temp_dir().join("poiskovik_ics_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cal.ics");
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Совещание по бюджету\r\nLOCATION:Переговорная 5\r\nDESCRIPTION:Обсудим квартальный отчёт\\nи план\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Отпуск\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
@@ -2369,7 +2369,7 @@ mod tests {
 
     #[test]
     fn vcf_cards_are_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_vcf_test");
+        let dir = std::env::temp_dir().join("poiskovik_vcf_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("contacts.vcf");
         let vcf = "BEGIN:VCARD\nVERSION:3.0\nFN:Иван Петров\nORG:ООО Ромашка\nEMAIL:ivan@example.com\nTEL:+7 999 123-45-67\nEND:VCARD\nBEGIN:VCARD\nFN:Анна Смирнова\nORG:ООО Лютик\nEND:VCARD\n";
@@ -2384,7 +2384,7 @@ mod tests {
     #[test]
     fn docx_missing_entry_is_empty() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("gdesktop_docx_empty");
+        let dir = std::env::temp_dir().join("poiskovik_docx_empty");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("b.docx");
         {
@@ -2416,7 +2416,7 @@ mod tests {
 
     #[test]
     fn xlsx_extraction() {
-        let dir = std::env::temp_dir().join("gdesktop_xlsx_test");
+        let dir = std::env::temp_dir().join("poiskovik_xlsx_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.xlsx");
         write_zip(
@@ -2440,7 +2440,7 @@ mod tests {
 
     #[test]
     fn pptx_notes_are_indexed() {
-        let dir = std::env::temp_dir().join("gdesktop_pptx_notes_test");
+        let dir = std::env::temp_dir().join("poiskovik_pptx_notes_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("n.pptx");
         write_zip(
@@ -2472,7 +2472,7 @@ mod tests {
 
     #[test]
     fn docx_footnotes_are_indexed() {
-        let dir = std::env::temp_dir().join("gdesktop_docx_notes_test");
+        let dir = std::env::temp_dir().join("poiskovik_docx_notes_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.docx");
         write_zip(
@@ -2500,7 +2500,7 @@ mod tests {
 
     #[test]
     fn pptx_extraction() {
-        let dir = std::env::temp_dir().join("gdesktop_pptx_test");
+        let dir = std::env::temp_dir().join("poiskovik_pptx_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.pptx");
         write_zip(
@@ -2588,7 +2588,7 @@ mod tests {
 
     #[test]
     fn pdf_extraction() {
-        let dir = std::env::temp_dir().join("gdesktop_pdf_test");
+        let dir = std::env::temp_dir().join("poiskovik_pdf_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("d.pdf");
         fs::write(&path, minimal_pdf("zebrapdf report body")).unwrap();
@@ -2599,7 +2599,7 @@ mod tests {
 
     #[test]
     fn pdf_title_from_info_is_read() {
-        let dir = std::env::temp_dir().join("gdesktop_pdf_title_test");
+        let dir = std::env::temp_dir().join("poiskovik_pdf_title_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.pdf");
         fs::write(
@@ -2616,7 +2616,7 @@ mod tests {
     #[test]
     fn zip_entry_bomb_is_rejected() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("gdesktop_zipbomb_test");
+        let dir = std::env::temp_dir().join("poiskovik_zipbomb_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bomb.docx");
         {
@@ -2638,7 +2638,7 @@ mod tests {
 
     #[test]
     fn audio_id3_metadata() {
-        let dir = std::env::temp_dir().join("gdesktop_audio_test");
+        let dir = std::env::temp_dir().join("poiskovik_audio_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mp3");
         fs::write(&path, b"").unwrap();
@@ -2655,7 +2655,7 @@ mod tests {
 
     #[test]
     fn image_without_exif_is_empty() {
-        let dir = std::env::temp_dir().join("gdesktop_image_test");
+        let dir = std::env::temp_dir().join("poiskovik_image_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("i.jpg");
         fs::write(&path, b"\xFF\xD8\xFF\xD9").unwrap(); // SOI/EOI без EXIF
@@ -2795,7 +2795,7 @@ mod tests {
         use acadrust::entities::{AttributeEntity, EntityType, Insert, MText, Text};
         use acadrust::{CadDocument, DxfWriter};
 
-        let dir = std::env::temp_dir().join("gdesktop_dxf_text");
+        let dir = std::env::temp_dir().join("poiskovik_dxf_text");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("drawing.dxf");
@@ -2851,7 +2851,7 @@ mod tests {
 
     #[test]
     fn xlsx_title_from_core_props() {
-        let dir = std::env::temp_dir().join("gdesktop_xlsx_title");
+        let dir = std::env::temp_dir().join("poiskovik_xlsx_title");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.xlsx");
         write_zip(
@@ -2897,7 +2897,7 @@ mod tests {
 
     #[test]
     fn mbox_messages_are_split() {
-        let dir = std::env::temp_dir().join("gdesktop_mbox_split_test");
+        let dir = std::env::temp_dir().join("poiskovik_mbox_split_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mail.mbox");
         fs::write(
@@ -2916,7 +2916,7 @@ mod tests {
 
     #[test]
     fn eml_extraction_title_is_subject() {
-        let dir = std::env::temp_dir().join("gdesktop_eml_test");
+        let dir = std::env::temp_dir().join("poiskovik_eml_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.eml");
         fs::write(
@@ -2939,7 +2939,7 @@ mod tests {
 
     #[test]
     fn truncated_or_garbage_email_inputs_do_not_panic() {
-        let dir = std::env::temp_dir().join("gdesktop_email_trunc");
+        let dir = std::env::temp_dir().join("poiskovik_email_trunc");
         fs::create_dir_all(&dir).unwrap();
         let samples = [
             "From - Mon Nov 24 09:00:00 2026\nSubject: One\n\nbody...",
@@ -2976,7 +2976,7 @@ mod tests {
 
     #[test]
     fn truncated_docx_does_not_panic() {
-        let dir = std::env::temp_dir().join("gdesktop_docx_trunc");
+        let dir = std::env::temp_dir().join("poiskovik_docx_trunc");
         fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.docx");
         write_zip(
@@ -2995,7 +2995,7 @@ mod tests {
 
     #[test]
     fn truncated_pdf_does_not_panic() {
-        let dir = std::env::temp_dir().join("gdesktop_pdf_trunc");
+        let dir = std::env::temp_dir().join("poiskovik_pdf_trunc");
         fs::create_dir_all(&dir).unwrap();
         let full = minimal_pdf("zebrapdf");
         let bad = dir.join("bad.pdf");

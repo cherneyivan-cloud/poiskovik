@@ -1,4 +1,4 @@
-//! Интеграционный тест локального HTTP-API (`gdesktop serve`).
+//! Интеграционный тест локального HTTP-API (`poiskovik-cli serve`).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_gdesktop")
+    env!("CARGO_BIN_EXE_poiskovik-cli")
 }
 
 fn free_port() -> u16 {
@@ -19,7 +19,7 @@ fn free_port() -> u16 {
 #[test]
 fn serve_returns_xml_results() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
-        "gdesktop_serve_{}_{}",
+        "poiskovik_serve_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -75,7 +75,7 @@ fn serve_returns_xml_results() {
     let mut health = String::new();
     stream.read_to_string(&mut health).unwrap();
     assert!(
-        health.contains("gdesktop-ok"),
+        health.contains("poiskovik-ok"),
         "опознавательный ответ /health: {health}"
     );
 
@@ -120,12 +120,12 @@ fn serve_returns_xml_results() {
     );
 
     let no_path = request_open(
-        "POST /api/open HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: gdesktop-open\r\n\r\n",
+        "POST /api/open HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: poiskovik-open\r\n\r\n",
     );
     assert!(no_path.contains("400 Bad Request"), "ответ: {no_path}");
 
     let outside = request_open(
-        "POST /api/open?path=C%3A%5CWindows%5Cwin.ini HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: gdesktop-open\r\n\r\n",
+        "POST /api/open?path=C%3A%5CWindows%5Cwin.ini HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: poiskovik-open\r\n\r\n",
     );
     assert!(
         outside.contains("400 Bad Request") || outside.contains("403 Forbidden"),
@@ -133,7 +133,7 @@ fn serve_returns_xml_results() {
     );
 
     let quote = request_open(
-        "POST /api/open?path=C%3A%5Cbad%22quote HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: gdesktop-open\r\n\r\n",
+        "POST /api/open?path=C%3A%5Cbad%22quote HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: poiskovik-open\r\n\r\n",
     );
     assert!(quote.contains("400 Bad Request"), "кавычка: {quote}");
 
@@ -171,7 +171,7 @@ fn serve_returns_xml_results() {
 #[test]
 fn serve_rejects_foreign_host_and_checks_token() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
-        "gdesktop_serve_token_{}_{}",
+        "poiskovik_serve_token_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -227,7 +227,7 @@ fn serve_rejects_foreign_host_and_checks_token() {
 #[test]
 fn serve_reloads_index_after_reindex() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
-        "gdesktop_serve_reload_{}_{}",
+        "poiskovik_serve_reload_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

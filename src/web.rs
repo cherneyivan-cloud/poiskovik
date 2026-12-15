@@ -1,7 +1,7 @@
 //! Локальный HTTP-API и веб-приложение результатов (P2-5).
 //!
-//! Используется и CLI (`gdesktop serve`), и GUI (`poiskovik --serve`), чтобы
-//! приложению не требовался отдельный `gdesktop.exe`.
+//! Используется и CLI (`poiskovik-cli serve`), и GUI (`poiskovik --serve`), чтобы
+//! приложению не требовался отдельный `poiskovik.exe`.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -19,7 +19,7 @@ pub fn serve(
     let initial = load_serve_index(dir);
     let Some(initial) = initial else {
         println!(
-            "Индекс не найден ({}). Сначала: gdesktop index <каталог>.",
+            "Индекс не найден ({}). Сначала: poiskovik-cli index <каталог>.",
             dir.display()
         );
         return Ok(());
@@ -471,7 +471,7 @@ $$('input[name=loc]').forEach(r=>r.onchange=()=>{if(r.checked){state.loc=r.value
 $('#sort').onchange=e=>{state.sort=e.target.value;apply()};
 hits.forEach(h=>h.addEventListener('click',e=>{if(e.target.closest('button'))return;hits.forEach(x=>x.classList.remove('selected'));h.classList.add('selected')}));
 document.addEventListener('click',e=>{const b=e.target.closest('[data-action]');if(!b)return;e.stopPropagation();const a=b.dataset.action;
-  if(a==='open'){const row=b.closest('.hit');const p=row?row.dataset.raw:'';const mode=b.dataset.mode||'open';const url='/api/open?mode='+encodeURIComponent(mode)+'&path='+encodeURIComponent(p)+TOKEN_Q;fetch(url,{method:'POST',headers:{'X-Requested-With':'gdesktop-open'}}).then(r=>r.text()).then(t=>{b.title=t}).catch(()=>{})}
+  if(a==='open'){const row=b.closest('.hit');const p=row?row.dataset.raw:'';const mode=b.dataset.mode||'open';const url='/api/open?mode='+encodeURIComponent(mode)+'&path='+encodeURIComponent(p)+TOKEN_Q;fetch(url,{method:'POST',headers:{'X-Requested-With':'poiskovik-open'}}).then(r=>r.text()).then(t=>{b.title=t}).catch(()=>{})}
   else if(a==='copy'){navigator.clipboard.writeText(b.dataset.path||'').then(()=>{const old=b.textContent;b.textContent='Скопировано ✓';setTimeout(()=>b.textContent=old,1400)}).catch(()=>{})}
   else if(a==='info'){const box=b.closest('.hit-body').querySelector('.info');box.hidden=!box.hidden}
 });
@@ -682,7 +682,7 @@ fn is_open_request_allowed(request: &str) -> bool {
     lines.any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
             name.trim().eq_ignore_ascii_case("x-requested-with")
-                && value.trim().eq_ignore_ascii_case("gdesktop-open")
+                && value.trim().eq_ignore_ascii_case("poiskovik-open")
         })
     })
 }
@@ -835,7 +835,7 @@ fn handle_connection(
 
     // Признак «это наш сервер» для GUI (порт может быть занят Google Desktop).
     if target == "/health" {
-        respond(&stream, "200 OK", "gdesktop-ok");
+        respond(&stream, "200 OK", "poiskovik-ok");
         return;
     }
 

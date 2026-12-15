@@ -156,7 +156,7 @@ Xapian или Meilisearch/Typesense, для больших данных — Elas
    `filetype/date/under/category`); top-k; retrieving stored content только для
    сниппетов; `SnippetGenerator` с `<mark>`.
 6. **Совместимость**: старый индекс оставить для отката; миграция — одноразовый rebuild
-   в `%LOCALAPPDATA%\gdesktop\tantivy`; переключатель `GDESKTOP_ENGINE=legacy|tantivy`.
+   в `%LOCALAPPDATA%\poiskovik\tantivy`; переключатель `GDESKTOP_ENGINE=legacy|tantivy`.
 7. **Бенчмарк на нашем корпусе**:
    - корпуса: `tests/corpus`, реальные 168 тыс. (N: + локальные), синтетика 1 млн;
    - метрики: время холодной/тёплой индексации, документов/с, размер индекса, пик RSS,
@@ -210,7 +210,7 @@ Xapian или Meilisearch/Typesense, для больших данных — Elas
 - Ограничения текущего этапа: `Ranking::Recency` сортирует уже найденную выборку по
   дате; произвольная сортировка по имени/размеру не реализована; `site:`-фильтр
   пока не применяется; старый `postings.bin` в режиме Tantivy не пишется.
-- Полная переиндексация: `GDESKTOP_ENGINE=tantivy gdesktop index --full` (сбрасывает
+- Полная переиндексация: `GDESKTOP_ENGINE=tantivy poiskovik-cli index --full` (сбрасывает
   Tantivy-каталог).
 
 ## Что не делаем

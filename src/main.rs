@@ -1,7 +1,7 @@
-//! CLI-точка входа `gdesktop`.
+//! CLI-точка входа `poiskovik`.
 //!
 //! Команды (см. `PLAN.md`):
-//! - `index` — инкрементальная индексация каталогов в `%LOCALAPPDATA%\gdesktop\index`;
+//! - `index` — инкрементальная индексация каталогов в `%LOCALAPPDATA%\poiskovik\index`;
 //! - `search` — поиск по сохранённому индексу (или по каталогу `--root` без сохранения);
 //! - `status` — состояние индекса.
 
@@ -10,19 +10,19 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use gdesktop::core::{Category, Document};
-use gdesktop::indexer::{self, ScanConfig};
-use gdesktop::search::{Engine, Index, Ranking, SearchOptions};
-use gdesktop::storage;
+use poiskovik::core::{Category, Document};
+use poiskovik::indexer::{self, ScanConfig};
+use poiskovik::search::{Engine, Index, Ranking, SearchOptions};
+use poiskovik::storage;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "gdesktop",
-    version = gdesktop::ENGINE_VERSION,
+    name = "poiskovik",
+    version = poiskovik::ENGINE_VERSION,
     about = "Локальный поиск по файлам диска (аналог Google Desktop Search)"
 )]
 struct Cli {
-    /// Каталог индекса (по умолчанию `%LOCALAPPDATA%\gdesktop\index`).
+    /// Каталог индекса (по умолчанию `%LOCALAPPDATA%\poiskovik\index`).
     #[arg(long, global = true)]
     index_dir: Option<String>,
 
@@ -189,20 +189,20 @@ fn main() -> std::process::ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // Постоянный воркер разбора DWG: читает пути из stdin, пишет текст в stdout.
     if args.iter().any(|a| a == "--extract-dwg-worker") {
-        gdesktop::indexer::parsers::dwg_worker_loop();
+        poiskovik::indexer::parsers::dwg_worker_loop();
         return std::process::ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--extract-worker") {
-        gdesktop::indexer::parsers::parser_worker_loop();
+        poiskovik::indexer::parsers::parser_worker_loop();
         return std::process::ExitCode::SUCCESS;
     }
     if let Some(pos) = args.iter().position(|a| a == "--extract-dwg") {
         let path = args.get(pos + 1).cloned().unwrap_or_default();
         // SAFETY: дочерний процесс однопоточный на этом этапе.
         unsafe { std::env::set_var("GDESKTOP_DWG_INPROCESS", "1") };
-        let extracted = gdesktop::indexer::parsers::extract(
+        let extracted = poiskovik::indexer::parsers::extract(
             std::path::Path::new(&path),
-            gdesktop::indexer::classify::Kind::Dwg,
+            poiskovik::indexer::classify::Kind::Dwg,
         );
         use std::io::Write as _;
         let mut out = std::io::stdout().lock();
@@ -222,7 +222,7 @@ fn main() -> std::process::ExitCode {
         // SAFETY: однопоточный старт CLI до запуска фоновых потоков.
         unsafe { std::env::set_var("GDESKTOP_INDEX_DIR", &dir) };
     }
-    gdesktop::panic_log::install(&dir);
+    poiskovik::panic_log::install(&dir);
     match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -261,7 +261,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if paths.is_empty() {
                 println!(
-                    "gdesktop index: каталоги не указаны. Укажите пути или сохраните их в настройках:\n  gdesktop settings C:\\Users\\me\\Documents"
+                    "poiskovik-cli index: каталоги не указаны. Укажите пути или сохраните их в настройках:\n  poiskovik-cli settings C:\\Users\\me\\Documents"
                 );
                 return Ok(());
             }
@@ -285,11 +285,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             // Штатный путь (Tantivy): общий потоковый конвейер с GUI — без
             // монолитного index.bin и полного update(); `--full` и legacy-движок
             // оставляют прежний путь ниже.
-            if gdesktop::search::tantivy_engine::enabled() && !full {
+            if poiskovik::search::tantivy_engine::enabled() && !full {
                 println!("Сканирование {} каталог(ов)…", paths.len());
-                let progress = gdesktop::indexer::ScanProgress::default();
+                let progress = poiskovik::indexer::ScanProgress::default();
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let summary = gdesktop::indexer::streaming::index_folders_streaming(
+                let summary = poiskovik::indexer::streaming::index_folders_streaming(
                     &dir, &paths, &progress, &cancel,
                 )?;
                 storage::save_roots(&dir, &paths)?;
@@ -346,13 +346,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             // Файловый скан заменяет только файловые документы: импортированные
             // веб-страницы, почта и закладки должны пережить переиндексацию.
             let documents = storage::merge_scanned(report.documents, previous);
-            gdesktop::mem::debug("cli: после merge_scanned");
+            poiskovik::mem::debug("cli: после merge_scanned");
             // P2-5: полная переиндексация Tantivy начинается с чистого диска.
-            if full && gdesktop::search::tantivy_engine::enabled() {
+            if full && poiskovik::search::tantivy_engine::enabled() {
                 storage::reset_tantivy(&dir);
             }
             storage::save(&dir, &documents)?;
-            gdesktop::mem::debug("cli: после save(index.bin)");
+            poiskovik::mem::debug("cli: после save(index.bin)");
             storage::save_roots(&dir, &paths)?;
             let mut settings = storage::load_settings(&dir);
             settings.roots = paths.clone();
@@ -382,9 +382,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Индекс сохранён в:     {}", dir.display());
             // Снимок инвертированного индекса нужен только старому движку:
             // для Tantivy поиск идёт по дисковому индексу.
-            if !gdesktop::search::tantivy_engine::enabled() {
+            if !poiskovik::search::tantivy_engine::enabled() {
                 let snapshot = Index::build(documents);
-                gdesktop::mem::debug("cli: после Index::build");
+                poiskovik::mem::debug("cli: после Index::build");
                 storage::save_index(&dir, &snapshot)?;
             }
             Ok(())
@@ -415,7 +415,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     storage::LoadOutcome::Loaded(docs) => docs,
                     storage::LoadOutcome::Missing => {
                         println!(
-                            "Индекс не найден ({}). Сначала выполните: gdesktop index <каталог>.",
+                            "Индекс не найден ({}). Сначала выполните: poiskovik-cli index <каталог>.",
                             dir.display()
                         );
                         return Ok(());
@@ -426,14 +426,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if documents.is_empty() {
                     println!(
-                        "Индекс пуст ({}). Сначала выполните: gdesktop index <каталог>.",
+                        "Индекс пуст ({}). Сначала выполните: poiskovik-cli index <каталог>.",
                         dir.display()
                     );
                     return Ok(());
                 }
                 Engine::Legacy(Index::build(documents))
             };
-            if !gdesktop::search::query::parse(&query).has_conditions() {
+            if !poiskovik::search::query::parse(&query).has_conditions() {
                 println!("Пустой запрос: укажите термин, фразу или фильтр.");
                 return Ok(());
             }
@@ -527,7 +527,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 let value = match &stats {
                     Some(s) => serde_json::json!({
-                        "engine": gdesktop::ENGINE_VERSION,
+                        "engine": poiskovik::ENGINE_VERSION,
                         "index_dir": dir.display().to_string(),
                         "documents": s.documents,
                         "bytes": s.bytes,
@@ -537,7 +537,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         "schema": s.schema,
                     }),
                     None => serde_json::json!({
-                        "engine": gdesktop::ENGINE_VERSION,
+                        "engine": poiskovik::ENGINE_VERSION,
                         "index_dir": dir.display().to_string(),
                         "documents": 0,
                         "index_present": false,
@@ -546,7 +546,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&value)?);
                 return Ok(());
             }
-            println!("gdesktop {}", gdesktop::ENGINE_VERSION);
+            println!("poiskovik {}", poiskovik::ENGINE_VERSION);
             println!("каталог индекса: {}", dir.display());
             match stats {
                 Some(s) => {
@@ -560,7 +560,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         );
                     } else if s.schema == 0 {
                         println!(
-                            "ВНИМАНИЕ: meta.json отсутствует или повреждён — выполните gdesktop index."
+                            "ВНИМАНИЕ: meta.json отсутствует или повреждён — выполните poiskovik-cli index."
                         );
                     } else if s.schema != storage::SCHEMA_VERSION {
                         println!(
@@ -570,14 +570,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
-                None => println!("индекс не найден (выполните gdesktop index <каталог>)"),
+                None => println!("индекс не найден (выполните poiskovik-cli index <каталог>)"),
             }
             Ok(())
         }
         Command::Watch { paths, debounce } => run_watch(&paths, &dir, debounce),
         Command::Serve { port, token } => {
             let token = token.or_else(|| std::env::var("GDESKTOP_SERVE_TOKEN").ok());
-            gdesktop::web::serve(port, token.as_deref(), &dir)
+            poiskovik::web::serve(port, token.as_deref(), &dir)
         }
         Command::History {
             limit,
@@ -710,7 +710,7 @@ fn run_tb(
                     Some(m.subject.clone())
                 },
                 content: format!("subject: {}\n{}\n{}", m.subject, m.from, m.body),
-                email: Some(Box::new(gdesktop::core::EmailMeta {
+                email: Some(Box::new(poiskovik::core::EmailMeta {
                     subject: m.subject.clone(),
                     from: m.from.clone(),
                     to: m.to.clone(),
@@ -814,7 +814,7 @@ fn run_pst(
                     Some(m.subject.clone())
                 },
                 content,
-                email: Some(Box::new(gdesktop::core::EmailMeta {
+                email: Some(Box::new(poiskovik::core::EmailMeta {
                     from: m.from.clone(),
                     to: m.to.clone(),
                     cc: m.cc.clone(),
@@ -905,7 +905,7 @@ fn run_settings(
         // без аргументов — показываем
         println!("Папки для индексирования:");
         if settings.roots.is_empty() {
-            println!("  (не заданы; выполните gdesktop settings C:\\путь)");
+            println!("  (не заданы; выполните poiskovik-cli settings C:\\путь)");
         }
         for root in &settings.roots {
             println!("  {root}");
@@ -929,12 +929,12 @@ fn run_settings(
         for root in &cleaned {
             println!("  {root}");
         }
-        println!("Проиндексируйте их: gdesktop index");
+        println!("Проиндексируйте их: poiskovik-cli index");
         return Ok(());
     }
     println!("Папки для индексирования:");
     if settings.roots.is_empty() {
-        println!("  (не заданы; выполните gdesktop settings C:\\путь)");
+        println!("  (не заданы; выполните poiskovik-cli settings C:\\путь)");
     }
     for root in &settings.roots {
         println!("  {root}");
@@ -960,7 +960,7 @@ fn run_cache(
     };
     if dirs.is_empty() {
         println!(
-            "Кэш браузеров не найден. Укажите каталог: gdesktop cache --dir <...\\Cache_Data>."
+            "Кэш браузеров не найден. Укажите каталог: poiskovik-cli cache --dir <...\\Cache_Data>."
         );
         return Ok(());
     }
@@ -1137,7 +1137,7 @@ fn run_autostart(action: &str) -> Result<(), Box<dyn std::error::Error>> {
         match action {
             "on" => {
                 let status = std::process::Command::new("reg")
-                    .args(["add", key, "/v", "gdesktop", "/t", "REG_SZ", "/d"])
+                    .args(["add", key, "/v", "poiskovik", "/t", "REG_SZ", "/d"])
                     .arg(launch.as_os_str())
                     .arg("/f")
                     .status()?;
@@ -1149,7 +1149,7 @@ fn run_autostart(action: &str) -> Result<(), Box<dyn std::error::Error>> {
             }
             "off" => {
                 let status = std::process::Command::new("reg")
-                    .args(["delete", key, "/v", "gdesktop", "/f"])
+                    .args(["delete", key, "/v", "poiskovik", "/f"])
                     .status()?;
                 if status.success() {
                     println!("Автозапуск выключен");
@@ -1159,7 +1159,7 @@ fn run_autostart(action: &str) -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {
                 let output = std::process::Command::new("reg")
-                    .args(["query", key, "/v", "gdesktop"])
+                    .args(["query", key, "/v", "poiskovik"])
                     .output()?;
                 println!(
                     "Автозапуск: {}",
@@ -1235,10 +1235,10 @@ fn run_watch(
     use notify::Watcher;
 
     if paths.is_empty() {
-        println!("gdesktop watch: укажите каталоги для слежения.");
+        println!("poiskovik-cli watch: укажите каталоги для слежения.");
         return Ok(());
     }
-    if gdesktop::search::tantivy_engine::enabled() {
+    if poiskovik::search::tantivy_engine::enabled() {
         return run_watch_streaming(paths, dir, debounce);
     }
     let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
@@ -1253,7 +1253,7 @@ fn run_watch(
     documents = storage::merge_scanned(report.documents, documents);
     storage::save(dir, &documents)?;
     // Снимок сразу после стартового скана: `search`/`serve` не будут пересобирать индекс.
-    if !gdesktop::search::tantivy_engine::enabled() {
+    if !poiskovik::search::tantivy_engine::enabled() {
         let _ = storage::save_index(dir, &Index::build(documents.clone()));
     }
     println!("Начальный индекс: {} документов", documents.len());
@@ -1335,7 +1335,7 @@ fn run_watch(
                         // Снимок — редко и после полной сверки, чтобы `search`/`serve`
                         // не пересобирали индекс каждый раз (P2-3).
                         let after_full = last_full.elapsed() < SNAPSHOT_EVERY;
-                        let snapshot_ok = if gdesktop::search::tantivy_engine::enabled() {
+                        let snapshot_ok = if poiskovik::search::tantivy_engine::enabled() {
                             true
                         } else {
                             storage::save_index(dir, &Index::build(documents.clone())).is_ok()
@@ -1364,10 +1364,10 @@ fn run_watch_streaming(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use notify::Watcher;
 
-    let progress = gdesktop::indexer::ScanProgress::default();
+    let progress = poiskovik::indexer::ScanProgress::default();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let summary =
-        gdesktop::indexer::streaming::index_folders_streaming(dir, paths, &progress, &cancel)?;
+        poiskovik::indexer::streaming::index_folders_streaming(dir, paths, &progress, &cancel)?;
     // Корни сохраняем, как и обычный index: сервер/поиск знают настройки.
     storage::save_roots(dir, paths)?;
     let mut settings = storage::load_settings(dir);
@@ -1376,7 +1376,7 @@ fn run_watch_streaming(
     println!("Начальный индекс: {} документов", summary.documents);
 
     let mut worker =
-        gdesktop::indexer::incremental::IncrementalWorker::new(dir.to_path_buf(), paths.to_vec());
+        poiskovik::indexer::incremental::IncrementalWorker::new(dir.to_path_buf(), paths.to_vec());
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
@@ -1399,18 +1399,18 @@ fn run_watch_streaming(
                 }
                 let changed: Vec<PathBuf> = changed.into_iter().collect();
                 match worker.apply(&changed, None)? {
-                    gdesktop::indexer::incremental::ApplyOutcome::Applied(sum) => println!(
+                    poiskovik::indexer::incremental::ApplyOutcome::Applied(sum) => println!(
                         "[{:?}] файлов: {}, документов: {}, удалено: {}, ошибок: {}",
                         event.kind, sum.updated_files, sum.updated_docs, sum.removed, sum.errors
                     ),
-                    gdesktop::indexer::incremental::ApplyOutcome::Busy => {
+                    poiskovik::indexer::incremental::ApplyOutcome::Busy => {
                         println!("watch: индекс занят другим проходом, батч пропущен")
                     }
                 }
                 if last_full.elapsed() > FULL_SYNC {
-                    let progress = gdesktop::indexer::ScanProgress::default();
+                    let progress = poiskovik::indexer::ScanProgress::default();
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    match gdesktop::indexer::streaming::index_folders_streaming(
+                    match poiskovik::indexer::streaming::index_folders_streaming(
                         dir, paths, &progress, &cancel,
                     ) {
                         Ok(sum) => println!(
@@ -1483,12 +1483,12 @@ fn remove_path_docs(documents: &mut Vec<Document>, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gdesktop::web::{
+    use poiskovik::web::{
         filetime_from_ms, host_is_local, icon_for, parse_query, results_page, url_decode,
         xml_escape,
     };
 
-    fn test_doc(id: u64, path: &str, category: gdesktop::core::Category) -> Document {
+    fn test_doc(id: u64, path: &str, category: poiskovik::core::Category) -> Document {
         Document {
             id,
             path: path.to_string(),
@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test]
     fn merge_scanned_keeps_external_sources() {
-        use gdesktop::core::Category;
+        use poiskovik::core::Category;
         let file = test_doc(7, "C:\\a\\b.txt", Category::File);
         let mail = test_doc(8, "tb://profile#1", Category::Email);
         let web = test_doc(9, "https://example.com/", Category::Web);
@@ -1518,7 +1518,7 @@ mod tests {
 
     #[test]
     fn upsert_web_keeps_richer_content() {
-        use gdesktop::core::Category;
+        use poiskovik::core::Category;
         let mut docs = vec![Document {
             path: "https://example.com/".into(),
             category: Category::Web,
@@ -1556,7 +1556,7 @@ mod tests {
 
     #[test]
     fn watcher_helpers_replace_and_remove_docs() {
-        use gdesktop::core::Category;
+        use poiskovik::core::Category;
         let mut docs = vec![
             test_doc(0, "C:\\w\\a.txt", Category::File),
             test_doc(1, "C:\\w\\bundle.zip!inner.txt", Category::File),
@@ -1663,7 +1663,7 @@ mod tests {
 
     #[test]
     fn icons_match_categories() {
-        use gdesktop::core::Category;
+        use poiskovik::core::Category;
         assert_eq!(icon_for(Category::Email), "/email.gif");
         assert_eq!(icon_for(Category::Web), "/web.gif");
         assert_eq!(icon_for(Category::File), "/file.gif");

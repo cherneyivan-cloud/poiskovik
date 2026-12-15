@@ -4,8 +4,8 @@
 
 use std::path::PathBuf;
 
-use gdesktop::indexer::classify::classify;
-use gdesktop::indexer::parsers::extract;
+use poiskovik::indexer::classify::classify;
+use poiskovik::indexer::parsers::extract;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(std::env::args().nth(1).ok_or("укажите файл DWG/DXF")?);

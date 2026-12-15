@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn missing_index_is_reported() {
-        let dir = std::env::temp_dir().join("gdesktop_cache_missing");
+        let dir = std::env::temp_dir().join("poiskovik_cache_missing");
         fs::create_dir_all(&dir).unwrap();
         let err = read_blockfile_cache(&dir, 10).unwrap_err();
         assert!(err.contains("index"), "неожиданная ошибка: {err}");
@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn wrong_magic_is_reported() {
-        let dir = std::env::temp_dir().join("gdesktop_cache_bad");
+        let dir = std::env::temp_dir().join("poiskovik_cache_bad");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("index"), vec![0u8; INDEX_TABLE_OFFSET + 4]).unwrap();
         let err = read_blockfile_cache(&dir, 10).unwrap_err();
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn long_key_is_read_from_external_file() {
-        let dir = std::env::temp_dir().join("gdesktop_cache_longkey");
+        let dir = std::env::temp_dir().join("poiskovik_cache_longkey");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn synthetic_cache_entry_is_read_end_to_end() {
-        let dir = std::env::temp_dir().join("gdesktop_cache_synth");
+        let dir = std::env::temp_dir().join("poiskovik_cache_synth");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

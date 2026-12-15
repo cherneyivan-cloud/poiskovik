@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use gdesktop::indexer::crawl::{CrawlOptions, collect_files_limited};
+use poiskovik::indexer::crawl::{CrawlOptions, collect_files_limited};
 
 fn main() {
     let mut args = std::env::args().skip(1);

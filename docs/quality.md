@@ -15,7 +15,7 @@ clippy/fmt — чисто. CI: `.github/workflows/ci.yml` (Linux + Windows).
 Дополнительно проверено **на реальном Linux** (Ubuntu 26.04 в WSL2, Rust 1.100): полный
 `cargo test`, `cargo clippy --features gui --all-targets -D warnings` (компилируются
 `rdev`-хук и трей), release-сборка обоих бинарников, CLI-дымовой тест
-`bash scripts/linux_smoke.sh target/release/gdesktop` (кириллица, JSON, `roots.json`,
+`bash scripts/linux_smoke.sh target/release/poiskovik` (кириллица, JSON, `roots.json`,
 `status`) и `scripts/watch_smoke.sh` (watcher индексирует новый файл за ~1 с).
 GUI в WSL не запускался (нет дисплея).
 
@@ -81,7 +81,7 @@ cargo run --release --example bench -- 3000
 
 Индекс: `index.bin` 2.6 МБ, `postings.bin` 5.4 МБ (только постинги, без копии
 документов), весь каталог ≈7.7 МБ. Воспроизвести:
-`bash scripts/snapshot_bench.sh target/release/gdesktop 20000`.
+`bash scripts/snapshot_bench.sh target/release/poiskovik 20000`.
 
 Вывод: для локального индекса на десятки тысяч файлов поиск — доли миллисекунды;
 основное время уходит на первичное сканирование диска (и его можно ускорять

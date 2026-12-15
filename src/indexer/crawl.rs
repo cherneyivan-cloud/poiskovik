@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn parallel_queue_skips_dirs_and_keeps_root_files() {
         let base =
-            std::env::temp_dir().join(format!("gdesktop_crawl_queue_{}", std::process::id()));
+            std::env::temp_dir().join(format!("poiskovik_crawl_queue_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("root");
         for dir in ["", "sub", "sub/deep", "skipme", "sub/skipme"] {
@@ -315,7 +315,8 @@ mod tests {
 
     #[test]
     fn parallel_queue_honours_cancel_max_and_discovered() {
-        let base = std::env::temp_dir().join(format!("gdesktop_crawl_ctrl_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("poiskovik_crawl_ctrl_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         for i in 0..8 {

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use gdesktop::indexer::{self, ScanConfig, ScanProgress, StreamFile};
-use gdesktop::search::tantivy_engine::{self, StreamWriter};
-use gdesktop::storage::{self, ContainerInfo, ContainerMap, DocInfo, DocInfoMap, DocMeta};
+use poiskovik::indexer::{self, ScanConfig, ScanProgress, StreamFile};
+use poiskovik::search::tantivy_engine::{self, StreamWriter};
+use poiskovik::storage::{self, ContainerInfo, ContainerMap, DocInfo, DocInfoMap, DocMeta};
 
 fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
@@ -188,7 +188,7 @@ fn run_full(cfg: &Config, fresh: bool) -> Result<(f64, u64, usize), String> {
                             containers.insert(ckey.clone(), info);
                             pending_containers.push((ckey, info));
                         }
-                        let mut batch: Vec<(gdesktop::core::Document, u64)> =
+                        let mut batch: Vec<(poiskovik::core::Document, u64)> =
                             Vec::with_capacity(docs.len());
                         for mut doc in docs {
                             doc.id = next_id;
@@ -286,7 +286,7 @@ fn run_full(cfg: &Config, fresh: bool) -> Result<(f64, u64, usize), String> {
                                 containers.insert(ckey.clone(), info);
                                 pending_containers.push((ckey, info));
                             }
-                            let mut batch: Vec<(gdesktop::core::Document, u64)> =
+                            let mut batch: Vec<(poiskovik::core::Document, u64)> =
                                 Vec::with_capacity(docs.len());
                             for mut doc in docs {
                                 doc.id = next_id;
@@ -440,7 +440,7 @@ fn run_full(cfg: &Config, fresh: bool) -> Result<(f64, u64, usize), String> {
 /// реальный `incremental::apply_changes` (load meta/containers, stream_file,
 /// StreamWriter upsert/commit, append_docs_meta).
 fn run_incremental(root: &Path, index_dir: &Path, file: &Path) -> Result<f64, String> {
-    use gdesktop::indexer::incremental::{ApplyOutcome, apply_changes};
+    use poiskovik::indexer::incremental::{ApplyOutcome, apply_changes};
     let started = Instant::now();
     let roots = vec![root.to_string_lossy().into_owned()];
     let files = [file.to_path_buf()];
@@ -462,7 +462,7 @@ fn run_incremental(root: &Path, index_dir: &Path, file: &Path) -> Result<f64, St
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Пример не реализует `--extract-dwg-worker` (это делает poiskovik/gdesktop),
+    // Пример не реализует `--extract-dwg-worker` (это делает poiskovik/poiskovik),
     // поэтому DWG разбираем в процессе — иначе current_exe() = этот пример.
     // SAFETY: однопоточный старт до запуска рабочих потоков.
     unsafe { std::env::set_var("GDESKTOP_DWG_INPROCESS", "1") };
@@ -474,7 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mode == "manifest-real" {
         let src = if arg2.is_empty() {
             std::env::var("LOCALAPPDATA")
-                .map(|p| PathBuf::from(p).join("gdesktop").join("index"))?
+                .map(|p| PathBuf::from(p).join("poiskovik").join("index"))?
         } else {
             PathBuf::from(arg2)
         };
@@ -482,7 +482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let meta = storage::load_docs_meta(&src);
         let load_ms = t.elapsed().as_secs_f64() * 1000.0;
         let bench =
-            std::env::temp_dir().join(format!("gdesktop_manifest_bench_{}", std::process::id()));
+            std::env::temp_dir().join(format!("poiskovik_manifest_bench_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&bench);
         std::fs::create_dir_all(&bench)?;
         let t = Instant::now();
@@ -501,7 +501,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let default_index = std::env::temp_dir().join("gdesktop_index_bench");
+    let default_index = std::env::temp_dir().join("poiskovik_index_bench");
     if mode == "incremental" {
         let index_dir = if arg2.is_empty() {
             default_index

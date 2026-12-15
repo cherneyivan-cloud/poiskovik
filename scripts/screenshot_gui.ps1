@@ -40,7 +40,7 @@ $idx = Join-Path $env:TEMP "gd_gui_shot_idx"
 if (Test-Path $idx) { [System.IO.Directory]::Delete($idx, $true) }
 New-Item -ItemType Directory -Force $idx | Out-Null
 
-& "$root\target\release\gdesktop.exe" --index-dir $idx index (Join-Path $root $Corpus) | Out-Null
+& "$root\target\release\poiskovik-cli.exe" --index-dir $idx index (Join-Path $root $Corpus) | Out-Null
 
 if ($Dark -or $Roots) {
     $settingsPath = Join-Path $idx 'settings.json'

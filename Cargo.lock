@@ -1865,39 +1865,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gdesktop"
-version = "0.2.19"
-dependencies = [
- "acadrust",
- "arc-swap",
- "base64",
- "bincode",
- "brotli-decompressor 4.0.3",
- "cfb",
- "clap",
- "eframe",
- "flate2",
- "id3",
- "kamadak-exif",
- "lopdf",
- "memmap2",
- "notify",
- "pst-markdown",
- "rayon",
- "rdev",
- "rfd",
- "rust-stemmers",
- "serde",
- "serde_json",
- "tantivy",
- "tray-icon",
- "walkdir",
- "windows-sys 0.61.2",
- "winresource",
- "zip",
-]
-
-[[package]]
 name = "gdk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3795,6 +3762,39 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "poiskovik"
+version = "0.2.20"
+dependencies = [
+ "acadrust",
+ "arc-swap",
+ "base64",
+ "bincode",
+ "brotli-decompressor 4.0.3",
+ "cfb",
+ "clap",
+ "eframe",
+ "flate2",
+ "id3",
+ "kamadak-exif",
+ "lopdf",
+ "memmap2",
+ "notify",
+ "pst-markdown",
+ "rayon",
+ "rdev",
+ "rfd",
+ "rust-stemmers",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tray-icon",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "winresource",
+ "zip",
 ]
 
 [[package]]

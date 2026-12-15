@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use rust_stemmers::{Algorithm, Stemmer};
 
-use gdesktop::tokenizer::{is_word_char, stem};
+use poiskovik::tokenizer::{is_word_char, stem};
 
 fn russian_stemmer() -> &'static Stemmer {
     static S: std::sync::OnceLock<Stemmer> = std::sync::OnceLock::new();
@@ -66,7 +66,7 @@ fn old_tokenize(text: &str) -> Vec<String> {
         if raw.is_empty() {
             return;
         }
-        let lowered = gdesktop::tokenizer::lowercase(raw);
+        let lowered = poiskovik::tokenizer::lowercase(raw);
         let term = stem(&lowered);
         if !term.is_empty() {
             tokens.push(term);

@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn xls_sst_is_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_xls_test");
+        let dir = std::env::temp_dir().join("poiskovik_xls_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.xls");
         // BIFF SST-запись: total=1, unique=1, строка "zebraxls" в UTF-16LE.
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn ppt_text_atom_is_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_ppt_test");
+        let dir = std::env::temp_dir().join("poiskovik_ppt_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.ppt");
         let text = "zebrappt slide";
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn doc_utf16_runs_are_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_doc_test");
+        let dir = std::env::temp_dir().join("poiskovik_doc_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.doc");
         let mut data = vec![0u8; 16];
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn non_cfb_is_rejected() {
-        let dir = std::env::temp_dir().join("gdesktop_ole_bad");
+        let dir = std::env::temp_dir().join("poiskovik_ole_bad");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.doc");
         std::fs::write(&path, b"not a compound file").unwrap();
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn msg_properties_are_extracted() {
-        let dir = std::env::temp_dir().join("gdesktop_msg_test");
+        let dir = std::env::temp_dir().join("poiskovik_msg_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.msg");
         {
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn truncated_cfb_does_not_panic() {
-        let dir = std::env::temp_dir().join("gdesktop_cfb_trunc");
+        let dir = std::env::temp_dir().join("poiskovik_cfb_trunc");
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.doc");
         write_cfb(&good, "WordDocument", b"zebradoc text data here");

@@ -7,7 +7,7 @@
 param(
     [string]$Thumbprint,
     [switch]$SelfSigned,
-    [string]$Msi = "dist\poiskovik-0.2.19.msi",
+    [string]$Msi = "dist\poiskovik-0.2.20.msi",
     [string[]]$Exe = @("target\release\poiskovik.exe"),
     [switch]$NoTimestamp
 )
@@ -18,7 +18,7 @@ Push-Location $root
 try {
     if ($SelfSigned) {
         $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-            -Subject "CN=gdesktop dev" -CertStoreLocation Cert:\CurrentUser\My `
+            -Subject "CN=poiskovik dev" -CertStoreLocation Cert:\CurrentUser\My `
             -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256
         $Thumbprint = $cert.Thumbprint
         Write-Host "Создан self-signed сертификат: $Thumbprint (CurrentUser\My)"

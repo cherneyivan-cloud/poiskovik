@@ -1079,7 +1079,7 @@ mod tests {
 
     #[test]
     fn mbox_becomes_separate_documents() {
-        let dir = std::env::temp_dir().join("gdesktop_mbox_docs");
+        let dir = std::env::temp_dir().join("poiskovik_mbox_docs");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -1136,7 +1136,7 @@ mod tests {
     #[test]
     fn broken_zip_keeps_previous_documents() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("gdesktop_zip_broken");
+        let dir = std::env::temp_dir().join("poiskovik_zip_broken");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bundle.zip");
@@ -1172,7 +1172,7 @@ mod tests {
 
     #[test]
     fn mbox_expands_into_email_documents() {
-        let dir = std::env::temp_dir().join("gdesktop_mbox_scan");
+        let dir = std::env::temp_dir().join("poiskovik_mbox_scan");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -1282,7 +1282,7 @@ mod tests {
 
     #[test]
     fn stream_file_skips_unchanged_and_reparses_changed() {
-        let dir = std::env::temp_dir().join("gdesktop_stream_file");
+        let dir = std::env::temp_dir().join("poiskovik_stream_file");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("note.txt");
@@ -1350,7 +1350,7 @@ mod tests {
 
     #[test]
     fn stream_file_keeps_old_on_transient_empty_parse() {
-        let dir = std::env::temp_dir().join("gdesktop_stream_file_empty");
+        let dir = std::env::temp_dir().join("poiskovik_stream_file_empty");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("doc.txt");
@@ -1501,7 +1501,7 @@ mod tests {
     #[test]
     fn zip_contents_become_documents() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("gdesktop_zip_scan");
+        let dir = std::env::temp_dir().join("poiskovik_zip_scan");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bundle.zip");
@@ -1642,7 +1642,7 @@ mod tests {
 
     #[test]
     fn empty_content_is_reparsed_on_incremental_scan() {
-        let dir = std::env::temp_dir().join("gdesktop_reparse_empty");
+        let dir = std::env::temp_dir().join("poiskovik_reparse_empty");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("value.txt");

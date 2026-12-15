@@ -27,7 +27,7 @@ public class GdHotkeys {
 
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release\poiskovik.exe')).Path
-$title = 'gdesktop — поиск'
+$title = 'poiskovik — поиск'
 
 function Stop-Gui {
     Get-Process poiskovik -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -39,7 +39,7 @@ function Start-Gui {
     $p = Start-Process -FilePath $exe -PassThru
     Start-Sleep -Seconds 5
     $h = [GdHotkeys]::FindWindowW([IntPtr]::Zero, $title)
-    if ($h -eq [IntPtr]::Zero) { throw 'окно gdesktop не найдено' }
+    if ($h -eq [IntPtr]::Zero) { throw 'окно poiskovik не найдено' }
     [GdHotkeys]::ForceForeground($h)
     Start-Sleep -Milliseconds 400
     return @{ Process = $p; Handle = $h }

@@ -10,9 +10,9 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use gdesktop::indexer::crawl::{CrawlOptions, collect_files_controlled};
-use gdesktop::indexer::incremental::{ApplyOutcome, IncrementalWorker};
-use gdesktop::indexer::{self, ScanProgress};
+use poiskovik::indexer::crawl::{CrawlOptions, collect_files_controlled};
+use poiskovik::indexer::incremental::{ApplyOutcome, IncrementalWorker};
+use poiskovik::indexer::{self, ScanProgress};
 
 fn env_secs(name: &str, default: f64) -> f64 {
     std::env::var(name)
@@ -28,7 +28,7 @@ fn fail(msg: &str) -> ! {
 }
 
 fn main() {
-    let base = std::env::temp_dir().join(format!("gdesktop_perf_gate_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("poiskovik_perf_gate_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let corpus = base.join("corpus");
     let index = base.join("index");

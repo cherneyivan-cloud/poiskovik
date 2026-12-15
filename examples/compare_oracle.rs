@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gdesktop::indexer::{ScanConfig, scan};
-use gdesktop::search::{Index, Ranking, SearchHit, SearchOptions};
+use poiskovik::indexer::{ScanConfig, scan};
+use poiskovik::search::{Index, Ranking, SearchHit, SearchOptions};
 use serde_json::Value;
 
 fn normalize(p: &str) -> String {

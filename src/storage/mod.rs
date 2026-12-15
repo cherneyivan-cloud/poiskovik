@@ -102,19 +102,31 @@ struct MetaFile {
 }
 
 /// Каталог индекса по умолчанию для текущего пользователя.
-pub fn default_index_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+fn local_app_base() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("gdesktop").join("index")
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn default_index_dir() -> PathBuf {
+    local_app_base().join("poiskovik").join("index")
 }
 
 /// Каталог индекса с учётом переменной окружения `GDESKTOP_INDEX_DIR`.
+/// При первом запуске новой версии старый каталог `%LOCALAPPDATA%\gdesktop`
+/// переносится в `%LOCALAPPDATA%\poiskovik`, чтобы существующий индекс не терялся.
 pub fn index_dir() -> PathBuf {
-    std::env::var_os("GDESKTOP_INDEX_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_index_dir)
+    if let Some(dir) = std::env::var_os("GDESKTOP_INDEX_DIR") {
+        return PathBuf::from(dir);
+    }
+    let base = local_app_base();
+    let new_dir = base.join("poiskovik");
+    let old_dir = base.join("gdesktop");
+    if !new_dir.exists() && old_dir.exists() {
+        let _ = std::fs::rename(&old_dir, &new_dir);
+    }
+    default_index_dir()
 }
 
 /// Максимальный размер, который декодер готов принять (защита от мусорных
@@ -352,7 +364,7 @@ pub fn invalidate_index(dir: &Path) {
 /// Пользовательские настройки (папки для индексирования).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
-    /// Каталоги, которые индексируются (`gdesktop index` без аргументов, GUI).
+    /// Каталоги, которые индексируются (`poiskovik-cli index` без аргументов, GUI).
     #[serde(default)]
     pub roots: Vec<String>,
     /// Обновлять индекс автоматически при простое машины (GUI). По умолчанию — да.
@@ -1198,7 +1210,7 @@ pub fn load_outcome(dir: &Path) -> LoadOutcome {
                     }
                     bin_problem = Some(format!(
                         "версия формата индекса {} не поддерживается (ожидается {}). \
-                         Переиндексируйте: gdesktop index <каталоги>",
+                         Переиндексируйте: poiskovik-cli index <каталоги>",
                         parsed.schema, SCHEMA_VERSION
                     ));
                 }
@@ -1230,7 +1242,7 @@ pub fn load_outcome(dir: &Path) -> LoadOutcome {
             if parsed.schema != 0 && parsed.schema != 2 && parsed.schema != SCHEMA_VERSION {
                 LoadOutcome::Corrupt(format!(
                     "версия формата индекса {} не поддерживается (ожидается {}). \
-                     Переиндексируйте: gdesktop index <каталоги>",
+                     Переиндексируйте: poiskovik-cli index <каталоги>",
                     parsed.schema, SCHEMA_VERSION
                 ))
             } else {
@@ -1363,7 +1375,7 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("gdesktop_store_{tag}_{}", std::process::id()))
+        std::env::temp_dir().join(format!("poiskovik_store_{tag}_{}", std::process::id()))
     }
 
     #[test]

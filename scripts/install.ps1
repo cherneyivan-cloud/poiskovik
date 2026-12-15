@@ -1,4 +1,4 @@
-﻿# Устанавливает «Поисковик»: релизная сборка + копирование в %LOCALAPPDATA%\gdesktop\bin.
+﻿# Устанавливает «Поисковик»: релизная сборка + копирование в %LOCALAPPDATA%\poiskovik\bin.
 # Запуск: pwsh -File scripts/install.ps1
 $ErrorActionPreference = 'Stop'
 
@@ -9,7 +9,7 @@ try {
     cargo build --release --features gui --bin poiskovik
     if ($LASTEXITCODE -ne 0) { exit 1 }
 
-    $binDir = Join-Path $env:LOCALAPPDATA 'gdesktop\bin'
+    $binDir = Join-Path $env:LOCALAPPDATA 'poiskovik\bin'
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     Copy-Item (Join-Path $root 'target\release\poiskovik.exe') $binDir -Force
     Write-Host "Установлено: $binDir\poiskovik.exe"

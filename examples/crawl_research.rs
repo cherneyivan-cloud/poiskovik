@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use gdesktop::indexer::DEFAULT_SKIP_DIRS;
-use gdesktop::indexer::crawl::{CrawlOptions, collect_files_controlled};
+use poiskovik::indexer::DEFAULT_SKIP_DIRS;
+use poiskovik::indexer::crawl::{CrawlOptions, collect_files_controlled};
 
 fn is_skipped(name: &str, skip: &[String]) -> bool {
     skip.iter().any(|s| s.eq_ignore_ascii_case(name))

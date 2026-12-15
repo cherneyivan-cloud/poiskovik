@@ -1,4 +1,4 @@
-//! Интеграционные тесты CLI: реальные вызовы бинаря `gdesktop`.
+//! Интеграционные тесты CLI: реальные вызовы бинаря `poiskovik`.
 //!
 //! Проверяют сквозной сценарий `index → search → status`, диагностику повреждённого
 //! индекса и подсказку для запроса из одних фильтров.
@@ -7,12 +7,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_gdesktop")
+    env!("CARGO_BIN_EXE_poiskovik-cli")
 }
 
 fn temp_index_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "gdesktop_cli_{tag}_{}_{}",
+        "poiskovik_cli_{tag}_{}_{}",
         std::process::id(),
         unique()
     ));
@@ -32,7 +32,7 @@ fn run(args: &[&str]) -> (bool, String, String) {
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
-        .expect("запуск gdesktop");
+        .expect("запуск poiskovik");
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -262,7 +262,7 @@ fn pdf_parser_timeout_kills_worker_and_logs_skip() {
         .env("GDESKTOP_PDF_TIMEOUT_SECS", "1")
         .env("GDESKTOP_PARSER_TEST_STALL_MS", "5000")
         .output()
-        .expect("gdesktop");
+        .expect("poiskovik");
     assert!(
         out.status.success(),
         "индексация должна продолжиться после таймаута: {}",

@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
-use gdesktop::indexer;
-use gdesktop::storage::DocInfoMap;
+use poiskovik::indexer;
+use poiskovik::storage::DocInfoMap;
 
 fn main() {
     // Пример не реализует `--extract-dwg-worker`; разбираем DWG в процессе.
@@ -26,7 +26,7 @@ fn main() {
     let crawl = indexer::crawl_candidates(&config, &progress, Some(&cancel));
     let files = crawl.files;
     let meta = DocInfoMap::new();
-    let containers = gdesktop::storage::ContainerMap::new();
+    let containers = poiskovik::storage::ContainerMap::new();
     let budget = indexer::ContentBudget::new(indexer::default_content_budget());
     let limiter = indexer::HeavyLimiter::new_default();
     let threads = std::thread::available_parallelism()

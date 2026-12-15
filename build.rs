@@ -4,7 +4,7 @@
 //! отсутствии SDK просто пропускается — сборка не ломается.
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/gdesktop.ico");
+    println!("cargo:rerun-if-changed=assets/poiskovik.ico");
 
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let host = std::env::var("HOST").unwrap_or_default();
@@ -13,7 +13,7 @@ fn main() {
     }
 
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("assets/gdesktop.ico");
+    res.set_icon("assets/poiskovik.ico");
     res.set("ProductName", "Поисковик");
     res.set("FileDescription", "Поисковик — поиск по файлам");
     res.set("LegalCopyright", "Поисковик");

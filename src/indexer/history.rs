@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn non_sqlite_is_rejected() {
-        let dir = std::env::temp_dir().join("gdesktop_hist_bad");
+        let dir = std::env::temp_dir().join("poiskovik_hist_bad");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.db");
         fs::write(&path, b"not a database at all").unwrap();
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn truncated_or_corrupt_dbs_do_not_panic() {
-        let dir = std::env::temp_dir().join("gdesktop_hist_trunc");
+        let dir = std::env::temp_dir().join("poiskovik_hist_trunc");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("trunc.db");
         let mut bytes = vec![0u8; 4096];
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn prepare_copy_works_without_wal() {
-        let dir = std::env::temp_dir().join("gdesktop_hist_copy");
+        let dir = std::env::temp_dir().join("poiskovik_hist_copy");
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.db");
         fs::write(&src, b"payload").unwrap();

@@ -39,7 +39,7 @@ pub fn total_ram_mb() -> Option<u64> {
 
 /// Печатает фазу и занятую память, если включён `GDESKTOP_MEM_DEBUG=1`.
 ///
-/// Пишет в stderr и в файл `%TEMP%/gdesktop-mem.log` — GUI-сборка без консоли, и
+/// Пишет в stderr и в файл `%TEMP%/poiskovik-mem.log` — GUI-сборка без консоли, и
 /// stderr там теряется.
 pub fn debug(stage: &str) {
     if std::env::var_os("GDESKTOP_MEM_DEBUG").is_none() {
@@ -54,7 +54,7 @@ pub fn debug(stage: &str) {
         None => format!("[{now}] [mem] {stage}: n/a"),
     };
     eprintln!("{line}");
-    let path = std::env::temp_dir().join("gdesktop-mem.log");
+    let path = std::env::temp_dir().join("poiskovik-mem.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

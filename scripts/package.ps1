@@ -48,7 +48,7 @@ try {
     if (Test-Path $wix) {
         Write-Host "== MSI (WiX) =="
         $msi = Join-Path (Split-Path -Parent $zip) "poiskovik-$version.msi"
-        & $wix build (Join-Path $root 'installer\gdesktop.wxs') -d "Version=$version" -o $msi
+        & $wix build (Join-Path $root 'installer\poiskovik.wxs') -d "Version=$version" -o $msi
         if ($LASTEXITCODE -ne 0) { Write-Host "MSI не собран" }
     }
     else {

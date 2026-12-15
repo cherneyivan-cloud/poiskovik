@@ -72,7 +72,7 @@ pub(super) fn watcher_thread(
         }
     }
     let mut worker =
-        gdesktop::indexer::incremental::IncrementalWorker::new(index_dir.clone(), roots);
+        poiskovik::indexer::incremental::IncrementalWorker::new(index_dir.clone(), roots);
     let debounce = Duration::from_millis(400);
     let mut pending: std::collections::BTreeSet<std::path::PathBuf> =
         std::collections::BTreeSet::new();
@@ -114,7 +114,7 @@ pub(super) fn watcher_thread(
                         continue;
                     }
                     match worker.apply(&paths, Some(&stop)) {
-                        Ok(gdesktop::indexer::incremental::ApplyOutcome::Applied(sum)) => {
+                        Ok(poiskovik::indexer::incremental::ApplyOutcome::Applied(sum)) => {
                             if sum.updated_docs > 0 || sum.removed > 0 || sum.errors > 0 {
                                 let msg = format!(
                                     "Индекс обновлён: файлов {} · документов {} · удалено {}",
@@ -124,7 +124,7 @@ pub(super) fn watcher_thread(
                                 egui_ctx.request_repaint();
                             }
                         }
-                        Ok(gdesktop::indexer::incremental::ApplyOutcome::Busy) => {
+                        Ok(poiskovik::indexer::incremental::ApplyOutcome::Busy) => {
                             // Идёт полный проход — он и учтёт изменения.
                         }
                         Err(e) => {

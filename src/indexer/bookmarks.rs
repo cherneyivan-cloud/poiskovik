@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn chrome_json_is_walked_recursively() {
-        let dir = std::env::temp_dir().join("gdesktop_bm_test");
+        let dir = std::env::temp_dir().join("poiskovik_bm_test");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Bookmarks");
         let json = r#"{
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn broken_json_returns_empty() {
-        let dir = std::env::temp_dir().join("gdesktop_bm_bad");
+        let dir = std::env::temp_dir().join("poiskovik_bm_bad");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Bookmarks");
         fs::write(&path, "{ not json").unwrap();

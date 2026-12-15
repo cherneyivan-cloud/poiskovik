@@ -60,7 +60,7 @@ Google Desktop собрана и систематизирована. Фаза 0.
 
 ### 2.3 Хранение индекса
 - Индекс оригинала лежал локально в `%LOCALAPPDATA%\Google\Google Desktop`.
-- **Для нас:** `%LOCALAPPDATA%\gdesktop\index\`.
+- **Для нас:** `%LOCALAPPDATA%\poiskovik\index\`.
 
 ## 3. Поиск: семантика запросов
 

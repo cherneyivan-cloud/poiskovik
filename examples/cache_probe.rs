@@ -11,7 +11,7 @@ fn main() {
         .nth(2)
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
-    match gdesktop::indexer::browser_cache::read_blockfile_cache_with(Path::new(&dir), limit, true)
+    match poiskovik::indexer::browser_cache::read_blockfile_cache_with(Path::new(&dir), limit, true)
     {
         Ok(pages) => {
             println!("страниц: {}", pages.len());

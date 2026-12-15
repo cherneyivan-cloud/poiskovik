@@ -12,7 +12,7 @@
 //! удалены — они конфликтовали с обычным вводом и системным меню. На других ОС
 //! глобальные хоткеи пока не реализованы — остаётся меню трея.
 //!
-//! Индекс берётся из `gdesktop index …`; кнопка «Обновить индекс»/пункт меню перечитывает
+//! Индекс берётся из `poiskovik-cli index …`; кнопка «Обновить индекс»/пункт меню перечитывает
 //! его. Ручная проверка обязательна: в headless-среде хоткеи и трей недоступны.
 
 #[cfg(not(windows))]
@@ -20,10 +20,10 @@ use std::sync::mpsc::Receiver;
 
 use eframe::egui;
 
-use gdesktop::core::Category;
-use gdesktop::search::{Engine, Index, SearchHit, SearchOptions};
-use gdesktop::storage;
-use gdesktop::update::UpdateInfo;
+use poiskovik::core::Category;
+use poiskovik::search::{Engine, Index, SearchHit, SearchOptions};
+use poiskovik::storage;
+use poiskovik::update::UpdateInfo;
 #[path = "gui/index_job.rs"]
 mod index_job;
 #[path = "gui/watcher.rs"]
@@ -88,7 +88,7 @@ fn load_index_state(dir: &std::path::Path) -> IndexState {
             index: None,
             index_error: false,
             status: format!(
-                "Индекс не найден. Настройте папки в «Настройки» или выполните: gdesktop index ({})",
+                "Индекс не найден. Настройте папки в «Настройки» или выполните: poiskovik-cli index ({})",
                 dir.display()
             ),
         },
@@ -148,7 +148,7 @@ struct App {
     /// Идёт переиндексация в фоне.
     indexing: bool,
     /// Живой прогресс фоновой индексации (файлы/проценты).
-    progress: Option<std::sync::Arc<gdesktop::indexer::ScanProgress>>,
+    progress: Option<std::sync::Arc<poiskovik::indexer::ScanProgress>>,
     /// Флаг отмены текущей индексации (сетевые папки могут обходиться минутами).
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Отложенное задание индексации: ждёт простоя.
@@ -297,7 +297,7 @@ impl App {
         let update_tx = app.job_tx.clone();
         let update_ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || {
-            if let Ok(Some(info)) = gdesktop::update::check_for_update(APP_VERSION) {
+            if let Ok(Some(info)) = poiskovik::update::check_for_update(APP_VERSION) {
                 let _ = update_tx.send(Job::UpdateAvailable(info));
                 update_ctx.request_repaint();
             }
@@ -358,7 +358,7 @@ impl App {
         if self.index_error || self.indexing || self.index.is_none() {
             return;
         }
-        if !gdesktop::search::tantivy_engine::enabled() {
+        if !poiskovik::search::tantivy_engine::enabled() {
             return;
         }
         let index_dir = storage::index_dir();
@@ -383,7 +383,7 @@ impl App {
         self.indexing = true;
         self.index_error = false;
         self.pause_requested = false;
-        let progress = std::sync::Arc::new(gdesktop::indexer::ScanProgress::default());
+        let progress = std::sync::Arc::new(poiskovik::indexer::ScanProgress::default());
         self.progress = Some(std::sync::Arc::clone(&progress));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancel = Some(std::sync::Arc::clone(&cancel));
@@ -449,7 +449,7 @@ impl App {
         std::thread::spawn(move || {
             let Some(port) = ensure_server() else {
                 let _ = tx.send(Job::Status(
-                    "Не удалось запустить локальный сервер (рядом с GUI нужен gdesktop.exe)"
+                    "Не удалось запустить локальный сервер (рядом с GUI нужен poiskovik.exe)"
                         .to_string(),
                 ));
                 return;
@@ -1605,7 +1605,7 @@ mod blocking_hook {
         WM_NCLBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
-    use gdesktop::hotkeys::{Detector, Key};
+    use poiskovik::hotkeys::{Detector, Key};
 
     static STATE: OnceLock<Mutex<Detector>> = OnceLock::new();
     static OS_VISIBLE: AtomicBool = AtomicBool::new(true);
@@ -1766,7 +1766,7 @@ mod rdev_hook {
 
     use rdev::{Event, EventType, Key as RdevKey};
 
-    use gdesktop::hotkeys::{Detector, Key};
+    use poiskovik::hotkeys::{Detector, Key};
 
     use super::Signal;
 
@@ -2515,7 +2515,7 @@ fn is_our_server(port: u16) -> bool {
     }
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
-    response.contains("gdesktop-ok")
+    response.contains("poiskovik-ok")
 }
 
 /// Убеждается, что наш локальный сервер запущен, и возвращает его порт.
@@ -3203,7 +3203,7 @@ fn ensure_single_instance() -> bool {
         .to_string_lossy()
         .to_lowercase()
         .hash(&mut hasher);
-    let name: Vec<u16> = format!("Local\\gdesktop-gui-singleton-{:016x}\0", hasher.finish())
+    let name: Vec<u16> = format!("Local\\poiskovik-gui-singleton-{:016x}\0", hasher.finish())
         .encode_utf16()
         .collect();
     // SAFETY: CreateMutexW только читает строку имени; дескриптор намеренно не закрываем —
@@ -3249,7 +3249,7 @@ fn serve_mode() -> ! {
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(WEB_PORT);
     let token = std::env::var("GDESKTOP_SERVE_TOKEN").ok();
-    match gdesktop::web::serve(port, token.as_deref(), &storage::index_dir()) {
+    match poiskovik::web::serve(port, token.as_deref(), &storage::index_dir()) {
         Ok(()) => std::process::exit(0),
         Err(e) => {
             eprintln!("serve: {e}");
@@ -3259,25 +3259,25 @@ fn serve_mode() -> ! {
 }
 
 fn main() -> eframe::Result<()> {
-    gdesktop::panic_log::install(&storage::index_dir());
+    poiskovik::panic_log::install(&storage::index_dir());
     // Служебный режим извлечения текста DWG в дочернем процессе (таймаут/изоляция).
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // Постоянный воркер разбора DWG: читает пути из stdin, пишет текст в stdout.
     if args.iter().any(|a| a == "--extract-dwg-worker") {
-        gdesktop::indexer::parsers::dwg_worker_loop();
+        poiskovik::indexer::parsers::dwg_worker_loop();
         std::process::exit(0);
     }
     if args.iter().any(|a| a == "--extract-worker") {
-        gdesktop::indexer::parsers::parser_worker_loop();
+        poiskovik::indexer::parsers::parser_worker_loop();
         std::process::exit(0);
     }
     if let Some(pos) = args.iter().position(|a| a == "--extract-dwg") {
         let path = args.get(pos + 1).cloned().unwrap_or_default();
         // SAFETY: дочерний процесс однопоточный на этом этапе.
         unsafe { std::env::set_var("GDESKTOP_DWG_INPROCESS", "1") };
-        let extracted = gdesktop::indexer::parsers::extract(
+        let extracted = poiskovik::indexer::parsers::extract(
             std::path::Path::new(&path),
-            gdesktop::indexer::classify::Kind::Dwg,
+            poiskovik::indexer::classify::Kind::Dwg,
         );
         use std::io::Write as _;
         let mut out = std::io::stdout().lock();
@@ -3286,7 +3286,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(0);
     }
     // Скрытый режим HTTP-сервера: `poiskovik --serve --port N`. Запускается
-    // самим GUI для «Расширенного поиска», отдельный gdesktop.exe не нужен.
+    // самим GUI для «Расширенного поиска», отдельный poiskovik.exe не нужен.
     if std::env::args().any(|a| a == "--serve") {
         serve_mode();
     }
@@ -3345,7 +3345,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "gdesktop",
+        "poiskovik",
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc, query, show_settings, auto_start);
@@ -3366,7 +3366,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gdesktop::core::Document;
+    use poiskovik::core::Document;
 
     #[test]
     fn roots_are_parsed_from_text() {
@@ -3432,7 +3432,7 @@ mod tests {
 
     #[test]
     fn index_state_reports_missing_and_loaded() {
-        let dir = std::env::temp_dir().join(format!("gdesktop_gui_state_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("poiskovik_gui_state_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3464,7 +3464,7 @@ mod tests {
 
     #[test]
     fn streaming_index_builds_and_reuses_unchanged() {
-        let base = std::env::temp_dir().join("gdesktop_gui_stream");
+        let base = std::env::temp_dir().join("poiskovik_gui_stream");
         let _ = std::fs::remove_dir_all(&base);
         let corpus = base.join("corpus");
         std::fs::create_dir_all(&corpus).unwrap();
@@ -3474,7 +3474,7 @@ mod tests {
         let roots = vec![corpus.to_string_lossy().to_string()];
         let cancel = std::sync::atomic::AtomicBool::new(false);
 
-        let progress = gdesktop::indexer::ScanProgress::default();
+        let progress = poiskovik::indexer::ScanProgress::default();
         let msg = index_folders(&index, &roots, &progress, &cancel).expect("первая индексация");
         assert!(msg.contains("Индекс: 2 документов"), "{msg}");
         assert!(
@@ -3489,7 +3489,7 @@ mod tests {
         );
 
         // Второй проход: файлы не менялись — ни один не читается заново.
-        let progress2 = gdesktop::indexer::ScanProgress::default();
+        let progress2 = poiskovik::indexer::ScanProgress::default();
         let msg2 = index_folders(&index, &roots, &progress2, &cancel).expect("вторая индексация");
         assert!(msg2.contains("Индекс: 2 документов"), "{msg2}");
         assert_eq!(progress2.reused(), 2, "неизменённые файлы переиспользованы");
@@ -3498,7 +3498,7 @@ mod tests {
 
     #[test]
     fn watcher_applies_new_file_incrementally() {
-        let base = std::env::temp_dir().join(format!("gdesktop_gui_watch_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("poiskovik_gui_watch_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let corpus = base.join("corpus");
         std::fs::create_dir_all(&corpus).unwrap();
@@ -3506,7 +3506,7 @@ mod tests {
         let index = base.join("index");
         let roots = vec![corpus.to_string_lossy().to_string()];
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let progress = gdesktop::indexer::ScanProgress::default();
+        let progress = poiskovik::indexer::ScanProgress::default();
         index_folders(&index, &roots, &progress, &cancel).expect("начальная индексация");
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3559,7 +3559,7 @@ mod tests {
     #[test]
     fn streaming_index_keeps_zip_inner_docs_on_repeat() {
         use std::io::Write as _;
-        let base = std::env::temp_dir().join("gdesktop_gui_stream_zip");
+        let base = std::env::temp_dir().join("poiskovik_gui_stream_zip");
         let _ = std::fs::remove_dir_all(&base);
         let corpus = base.join("corpus");
         std::fs::create_dir_all(&corpus).unwrap();
@@ -3577,14 +3577,14 @@ mod tests {
         let roots = vec![corpus.to_string_lossy().to_string()];
         let cancel = std::sync::atomic::AtomicBool::new(false);
 
-        let progress = gdesktop::indexer::ScanProgress::default();
+        let progress = poiskovik::indexer::ScanProgress::default();
         let msg = index_folders(&index, &roots, &progress, &cancel).expect("индексация");
         assert!(msg.contains("2 документов"), "{msg}");
         let containers = storage::load_containers(&index);
         assert!(containers.contains_key(&zip_path.to_string_lossy().into_owned()));
 
         // Повторный проход: zip не переразбирается, его внутренний документ на месте.
-        let progress2 = gdesktop::indexer::ScanProgress::default();
+        let progress2 = poiskovik::indexer::ScanProgress::default();
         let msg2 = index_folders(&index, &roots, &progress2, &cancel).expect("повтор");
         assert!(msg2.contains("2 документов"), "{msg2}");
         assert_eq!(progress2.reused(), 2, "zip и txt переиспользованы");
@@ -3610,7 +3610,7 @@ mod tests {
 
     #[test]
     fn cancelled_crawl_keeps_existing_index() {
-        let dir = std::env::temp_dir().join(format!("gdesktop_gui_cancel_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("poiskovik_gui_cancel_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let previous = vec![
@@ -3641,7 +3641,7 @@ mod tests {
 
         // Отмена сразу: обход не начался, сохранять нечего.
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        let progress = gdesktop::indexer::ScanProgress::default();
+        let progress = poiskovik::indexer::ScanProgress::default();
         let msg = index_folders(&dir, &["C:\\nope".to_string()], &progress, &cancel).unwrap();
         assert!(msg.contains("не изменён"), "{msg}");
 

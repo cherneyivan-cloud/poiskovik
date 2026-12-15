@@ -3,7 +3,7 @@
 # Запуск: bash scripts/snapshot_bench.sh [бинарник] [число файлов]
 set -euo pipefail
 
-BIN="${1:-./target/release/gdesktop}"
+BIN="${1:-./target/release/poiskovik-cli}"
 N="${2:-20000}"
 WORK="$(mktemp -d)"
 CORPUS="$WORK/corpus"

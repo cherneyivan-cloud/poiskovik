@@ -128,7 +128,7 @@ if ($UseRegistration) {
     }
     Write-Host "PluginId: $PluginId"
     $registrar = New-Object -ComObject GoogleDesktop.Registrar
-    Invoke-Com $registrar "StartComponentRegistration" @($PluginId, "gdesktop oracle calibration (read-only)") | Out-Null
+    Invoke-Com $registrar "StartComponentRegistration" @($PluginId, "poiskovik oracle calibration (read-only)") | Out-Null
     $regObj = Invoke-Com $registrar "GetRegistrationInterface" @("GoogleDesktop.QueryRegistration")
     $cookie = Invoke-Com $regObj "RegisterPlugin" @($PluginId, $true)
     Invoke-Com $registrar "FinishComponentRegistration" | Out-Null

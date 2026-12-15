@@ -1,4 +1,4 @@
-# gdesktop — Rust-аналог Google Desktop Search
+# poiskovik — Rust-аналог Google Desktop Search
 
 Локальный поиск по файлам диска: индексирует имена и содержимое файлов и находит их
 за доли миллисекунды. Написан на Rust, без сетевых запросов и телеметрии (в отличие от
@@ -19,11 +19,11 @@
   и multipart декодируются).
 - **Стемминг** рус/англ (Snowball): `reports` находит `report`, `отчёты` — `отчёт`.
 - **Веб-история и закладки** браузеров (Chrome/Edge/Firefox) через собственный pure-Rust
-  reader SQLite и JSON: `gdesktop history`/`bookmarks` с `--import`; ищутся по `site:` и
+  reader SQLite и JSON: `poiskovik-cli history`/`bookmarks` с `--import`; ищутся по `site:` и
   категории `web`.
-- **Кэш посещённых страниц** (blockfile Chrome/Edge): `gdesktop cache --import` —
+- **Кэш посещённых страниц** (blockfile Chrome/Edge): `poiskovik-cli cache --import` —
   текст HTML/JSON/XML (+JS/CSS по `--assets`), см. `docs/browser-cache.md`.
-- **Автообновление индекса** (`gdesktop watch`): точечно переиндексируются только
+- **Автообновление индекса** (`poiskovik-cli watch`): точечно переиндексируются только
   изменённые файлы, раз в 10 минут — полная сверка.
 - Локальный HTTP-API поиска (аналог `127.0.0.1:4664`, XML-ответ как у GDS:
   `count` — всего совпадений, `doc_id`, FILETIME в `time`, `icon`). `doc_id` —
@@ -36,11 +36,11 @@
 - Операторы запроса: `"фраза"`, `-исключение`, `filetype:`, `under:`, `in:`, `site:`,
   `category:` (`type:`) — `file`/`email`/`web`/`im`/`contact`.
 - Режимы сортировки: по релевантности и по дате (`--recency`).
-- **Папки индексирования в настройках**: `gdesktop settings <папки>`; в GUI — кнопка
+- **Папки индексирования в настройках**: `poiskovik-cli settings <папки>`; в GUI — кнопка
   **«📁 Папки индексации»** (и пункт меню трея): список папок с удалением по одной,
   добавление через нативный диалог выбора папки («➕ Добавить папку…»), ручное
   редактирование списка, кнопка «Сохранить и проиндексировать» (фоновая индексация);
-  `gdesktop index` без аргументов берёт их из настроек.
+  `poiskovik-cli index` без аргументов берёт их из настроек.
 - **Первичная автонастройка**: при первом запуске GUI без индекса и без настроек
   автоматически индексируются **диск системы (`C:\`) и папка пользователя** (как
   «индексировать этот компьютер» в GDS; системные каталоги `Windows`, `Program Files`,
@@ -90,7 +90,7 @@
   Окно плавающее и не показывает консоль (GUI-подсистема; фоновый сервер запускается
   скрыто). Иконка приложения — из `assets/icon.png` (окно, трей, exe и MSI).
 - **Веб-приложение результатов**: кнопка «Расширенный поиск» отдаёт URL браузеру по
-  умолчанию через системный `ShellExecuteW` (не Проводник). `gdesktop serve` по умолчанию
+  умолчанию через системный `ShellExecuteW` (не Проводник). `poiskovik-cli serve` по умолчанию
   слушает 4664, GUI выбирает **4567** (4664 занимает оригинальный Google
   Desktop). Интерфейс: шапка с поиском и кнопками «Искать на компьютере»/«Искать в
   интернете», метаданные индекса, вкладки по типам, сайдбар фильтров (тип, дата,
@@ -103,7 +103,7 @@
   (`Re:`/`Fwd:`/`Ответ:` по теме) схлопываются в один результат
   (`copies`/`versions`/`thread`). Группировки отключаются независимо:
   `--all-copies`, `--all-versions`, `--all-threads` или все сразу `--no-grouping`.
-- Персистентный индекс в `%LOCALAPPDATA%\gdesktop\index` с инкрементальным обновлением
+- Персистентный индекс в `%LOCALAPPDATA%\poiskovik\index` с инкрементальным обновлением
   (неизменённые файлы не перечитываются).
 - Список пропускаемых расширений и каталогов взят из настроек оригинала.
 
@@ -115,8 +115,8 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
 ```
 
-Скрипт собирает релизную версию и кладёт `gdesktop.exe` в `%LOCALAPPDATA%\gdesktop\bin`.
-Либо просто `cargo build --release` → `target/release/gdesktop.exe`.
+Скрипт собирает релизную версию и кладёт `poiskovik.exe` в `%LOCALAPPDATA%\poiskovik\bin`.
+Либо просто `cargo build --release` → `target/release/poiskovik-cli.exe`.
 
 ### Linux/macOS
 
@@ -129,10 +129,10 @@ sudo apt-get install libgtk-3-dev libxkbcommon-dev libx11-dev libxdo-dev \
   libayatana-appindicator3-dev
 
 # дымовой тест CLI (индексация, кириллица, JSON, status)
-bash scripts/linux_smoke.sh target/release/gdesktop
+bash scripts/linux_smoke.sh target/release/poiskovik-cli
 
 # живая проверка watcher (новый файл попадает в индекс)
-bash scripts/watch_smoke.sh target/release/gdesktop
+bash scripts/watch_smoke.sh target/release/poiskovik-cli
 ```
 
 На Linux проверено на Ubuntu 26.04 (WSL2): тесты, clippy с `gui`, release-сборка и
@@ -148,7 +148,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
 Собирает `dist/poiskovik-<версия>-win64.zip` (**только `poiskovik.exe`** + README +
 `docs/` вместе со скриншотом) и, если установлен WiX 4
 (`dotnet tool install --global wix --version 4.0.6`), `dist/poiskovik-<версия>.msi`
-(per-user установка в `%LOCALAPPDATA%\gdesktop`, ярлык «Поисковик» в меню «Пуск»).
+(per-user установка в `%LOCALAPPDATA%\poiskovik`, ярлык «Поисковик» в меню «Пуск»).
 
 ### Подпись
 
@@ -159,80 +159,80 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sign.ps1 -Thumbprint
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sign.ps1 -SelfSigned
 ```
 
-Подписывает MSI и `target\release\gdesktop.exe`. Для подписи внутри zip подпишите exe до
+Подписывает MSI и `target\release\poiskovik.exe`. Для подписи внутри zip подпишите exe до
 упаковки (или распространяйте MSI).
 
 ## Использование
 
 ```powershell
 # 1) Проиндексировать каталоги (инкрементально; можно повторять)
-gdesktop index C:\Users\me\Documents C:\work
+poiskovik-cli index C:\Users\me\Documents C:\work
 # полная переиндексация (без кэша; после исправлений парсеров):
-gdesktop index --full
+poiskovik-cli index --full
 # повторить последние каталоги без аргументов:
-gdesktop index
+poiskovik-cli index
 
 # 2) Искать по сохранённому индексу
-gdesktop search "квартальный отчёт"
-gdesktop search "gadmarc -three" -n 5
-gdesktop search "report filetype:txt under:C:\work"
+poiskovik-cli search "квартальный отчёт"
+poiskovik-cli search "gadmarc -three" -n 5
+poiskovik-cli search "report filetype:txt under:C:\work"
 
 # 3) Поиск по дате изменения (сначала новые)
-gdesktop search "отчёт" --recency
+poiskovik-cli search "отчёт" --recency
 
 # JSON-вывод (для интеграций)
-gdesktop search "отчёт" --json
+poiskovik-cli search "отчёт" --json
 
 # Показать одинаковые копии отдельными строками (по умолчанию они схлопнуты)
-gdesktop search "отчёт" --all-copies
+poiskovik-cli search "отчёт" --all-copies
 
 # Версии файла и письма треда тоже можно не схлопывать (или всё сразу)
-gdesktop search "отчёт" --all-versions --all-threads
-gdesktop search "отчёт" --no-grouping
+poiskovik-cli search "отчёт" --all-versions --all-threads
+poiskovik-cli search "отчёт" --no-grouping
 
 # 4) Статус индекса
-gdesktop status
-gdesktop status --json     # для скриптов и мониторинга
+poiskovik-cli status
+poiskovik-cli status --json     # для скриптов и мониторинга
 
 # 5) Автообновление индекса при изменениях файлов (Ctrl+C для выхода)
-gdesktop watch C:\Users\me\Documents C:\work
+poiskovik-cli watch C:\Users\me\Documents C:\work
 
 # 6) Локальный HTTP-API (как у оригинала)
 #    http://127.0.0.1:4664/search?q=отчёт&format=xml
 #    &num=20 — сколько вернуть; &category=email — только письма
 #    сервер принимает только Host: 127.0.0.1/localhost
-gdesktop serve --port 4664
-gdesktop serve --port 4664 --token secret   # тогда нужен &s=secret
+poiskovik-cli serve --port 4664
+poiskovik-cli serve --port 4664 --token secret   # тогда нужен &s=secret
 
 # 7) Веб-история и закладки браузеров (показать / импортировать в индекс)
-gdesktop history --limit 2000
-gdesktop history --limit 2000 --import
-gdesktop bookmarks --import
+poiskovik-cli history --limit 2000
+poiskovik-cli history --limit 2000 --import
+poiskovik-cli bookmarks --import
 
 # Кэш страниц Chrome/Edge (blockfile): текст посещённых страниц
-gdesktop cache --limit 500            # показать
-gdesktop cache --limit 500 --import   # добавить/обновить в индексе
-gdesktop cache --assets --import      # вместе с JS/CSS
-gdesktop cache --dir "C:\...\Cache_Data" --import  # конкретный кэш
+poiskovik-cli cache --limit 500            # показать
+poiskovik-cli cache --limit 500 --import   # добавить/обновить в индексе
+poiskovik-cli cache --assets --import      # вместе с JS/CSS
+poiskovik-cli cache --dir "C:\...\Cache_Data" --import  # конкретный кэш
 
 # Почта Outlook из PST/OST (PST должен быть не занят Outlook)
-gdesktop pst "C:\Users\me\Documents\Outlook.pst" --import
+poiskovik pst "C:\Users\me\Documents\Outlook.pst" --import
 # Файл занят Outlook? Можно взять копию через теневой снимок (нужен админ):
 #   powershell -ExecutionPolicy Bypass -File scripts/vss_copy.ps1
-#   gdesktop pst "dist\vss\Outlook.pst" --import
+#   poiskovik pst "dist\vss\Outlook.pst" --import
 
 # Почта Thunderbird: gloda-база или mbox-папки профиля
-gdesktop tb --import                                  # gloda (если есть), иначе профиль
-gdesktop tb --profile "C:\...\Thunderbird\Profiles\xxx.default" --import
-gdesktop tb --db "C:\...\global-messages-db.sqlite" --json
+poiskovik-cli tb --import                                  # gloda (если есть), иначе профиль
+poiskovik-cli tb --profile "C:\...\Thunderbird\Profiles\xxx.default" --import
+poiskovik-cli tb --db "C:\...\global-messages-db.sqlite" --json
 
 # Автозапуск при входе в Windows
-gdesktop autostart on     # включить
-gdesktop autostart status # проверить
-gdesktop autostart off    # выключить
+poiskovik-cli autostart on     # включить
+poiskovik-cli autostart status # проверить
+poiskovik-cli autostart off    # выключить
 
 # Поиск без сохранения: проиндексировать каталог в памяти
-gdesktop search "gadmarc" --root tests/corpus
+poiskovik-cli search "gadmarc" --root tests/corpus
 ```
 
 ### Операторы
@@ -313,7 +313,8 @@ uv pip install --python .venv-winuse\Scripts\python.exe windows-use
 Скриншоты — в `target/ui-winuse/`. Каталог `.venv-winuse` — только для разработки,
 в поставку не входит.
 
-Проверки: scripts/gate.ps1 (mt + clippy -D warnings + тесты), scripts/perf_gate.ps1 (синтетический перфоманс-гейт), scripts/ui_test_winuse.py (UI-тест Windows-Use).
+Проверки: scripts/gate.ps1 (
+mt + clippy -D warnings + тесты), scripts/perf_gate.ps1 (синтетический перфоманс-гейт), scripts/ui_test_winuse.py (UI-тест Windows-Use).
 Релизы: <https://github.com/cherneyivan-cloud/poiskovik/releases/latest>.
 
 Безопасность и приватность: см. [`SECURITY.md`](SECURITY.md) — всё работает локально,
@@ -327,7 +328,7 @@ uv pip install --python .venv-winuse\Scripts\python.exe windows-use
 cargo run --release --features gui --bin poiskovik
 ```
 
-CLI-движок `gdesktop.exe` используется для разработки, тестов и серверных сценариев;
+CLI-движок `poiskovik-cli.exe` используется для разработки, тестов и серверных сценариев;
 в дистрибутив/установщик он больше не входит — все функции доступны в `poiskovik.exe`.
 
 - **Быстрый вызов окна** (показать/скрыть): **Ctrl-Ctrl** (как в оригинале) либо
@@ -374,12 +375,12 @@ CLI-движок `gdesktop.exe` используется для разработ
 
 ## Ограничения
 
-Почта индексируется из файлов `.eml`/`.mbox`/`.msg`, PST/OST (`gdesktop pst`), а также из
-Thunderbird: gloda-база и mbox-папки профиля (`gdesktop tb`, флаг `--profile`). Каждое
+Почта индексируется из файлов `.eml`/`.mbox`/`.msg`, PST/OST (`poiskovik pst`), а также из
+Thunderbird: gloda-база и mbox-папки профиля (`poiskovik-cli tb`, флаг `--profile`). Каждое
 письмо `.mbox` индексируется отдельным документом (работают `subject:`/`from:` и треды).
 Темы в MIME encoded-words (RFC 2047) декодируются. Устаревшие `.doc`/`.ppt` разбираются
 эвристически (возможен служебный мусор в тексте).
 
-> При обновлении с прежней версии переиндексируйте (`gdesktop index …`): схема индекса
+> При обновлении с прежней версии переиндексируйте (`poiskovik-cli index …`): схема индекса
 > v3 (метаданные писем), а с ревизии 64 изменились позиции CJK-биграмм — для корректного
 > фразового поиска по иероглифам нужен свежий индекс.

@@ -5,8 +5,8 @@
 
 use std::path::PathBuf;
 
-use gdesktop::indexer::{ScanConfig, scan};
-use gdesktop::search::{Index, SearchOptions};
+use poiskovik::indexer::{ScanConfig, scan};
+use poiskovik::search::{Index, SearchOptions};
 use serde_json::Value;
 
 #[test]

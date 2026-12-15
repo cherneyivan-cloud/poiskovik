@@ -1,4 +1,4 @@
-# Generates assets/icon.png, icon64.png, icon_rgba.bin and gdesktop.ico.
+# Generates assets/icon.png, icon64.png, icon_rgba.bin and poiskovik.ico.
 # Style: dark navy rounded square, glass magnifier over documents, cyan scan line.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make_icon.ps1
 $ErrorActionPreference = 'Stop'
@@ -242,8 +242,8 @@ foreach ($size in $sizes) {
 }
 foreach ($size in $sizes) { $bw.Write($pngs[$size]) }
 $bw.Flush()
-[System.IO.File]::WriteAllBytes((Join-Path $assets 'gdesktop.ico'), $ms.ToArray())
+[System.IO.File]::WriteAllBytes((Join-Path $assets 'poiskovik.ico'), $ms.ToArray())
 $bw.Dispose(); $ms.Dispose()
 $bmp.Dispose()
 
-"icon: $assets\{icon.png,icon64.png,icon_rgba.bin,gdesktop.ico} regenerated"
+"icon: $assets\{icon.png,icon64.png,icon_rgba.bin,poiskovik.ico} regenerated"

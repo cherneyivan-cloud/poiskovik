@@ -29,7 +29,7 @@ use crate::search::advanced::{self, Expr as AdvExpr, Field as AdvField};
 use crate::search::query::parse as parse_query;
 use crate::search::{SearchHit, SearchOptions};
 
-const TOKENIZER: &str = "gdesktop";
+const TOKENIZER: &str = "poiskovik";
 const SCHEMA_VERSION: u32 = 1;
 const MANIFEST_FILE: &str = "tantivy_manifest.bin";
 const MANIFEST_JSON: &str = "tantivy_manifest.json";
@@ -1299,7 +1299,7 @@ mod tests {
 
     #[test]
     fn repeated_update_does_not_duplicate_documents() {
-        let dir = std::env::temp_dir().join("gdesktop_tantivy_update");
+        let dir = std::env::temp_dir().join("poiskovik_tantivy_update");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let doc = Document {
@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn stream_writer_upserts_deletes_and_writes_meta_files() {
-        let dir = std::env::temp_dir().join("gdesktop_tantivy_stream");
+        let dir = std::env::temp_dir().join("poiskovik_tantivy_stream");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let doc = Document {
@@ -1375,7 +1375,7 @@ mod tests {
 
     #[test]
     fn manifest_json_migration_and_bincode_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("gdesktop_manifest_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("poiskovik_manifest_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let old = Manifest {
@@ -1407,7 +1407,7 @@ mod tests {
 
     #[test]
     fn advanced_syntax_is_applied() {
-        let dir = std::env::temp_dir().join("gdesktop_tantivy_advanced");
+        let dir = std::env::temp_dir().join("poiskovik_tantivy_advanced");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let doc = |path: &str, content: &str| Document {

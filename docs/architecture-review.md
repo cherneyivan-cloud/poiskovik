@@ -1,4 +1,4 @@
-# Ревью архитектуры gdesktop
+# Ревью архитектуры poiskovik
 
 Проведено внешним агентом-ревьюером; ниже — сводка и статус по замечаниям.
 Ревизия кода, закрывающая P0, уже применена (см. отметки ✅).
@@ -46,12 +46,12 @@ core → tokenizer → indexer → search / storage → CLI / GUI
 
 ### P1 — покрытие цели
 - ✅ DOCX, RTF, PDF, XLSX, PPTX — реализованы (golden `c14`–`c17`).
-- ✅ Watcher (`gdesktop watch`) и локальный HTTP-API (`gdesktop serve`, порт 4664).
+- ✅ Watcher (`poiskovik-cli watch`) и локальный HTTP-API (`poiskovik-cli serve`, порт 4664).
 - ✅ Устаревшие DOC/XLS/PPT (OLE/CFB): `.xls` — BIFF SST, `.ppt` — TextChars/TextBytes
   atoms, `.doc` — эвристика UTF-16/ASCII; golden `c23`–`c25`.
 - Почта: ✅ `.eml`/`.mbox` и Outlook `.msg` (операторы `subject/from/to/cc/bcc` работают);
   базы Outlook (PST)/Thunderbird (Mork) — остаются.
-- Веб-история и закладки: ✅ Chrome/Edge/Firefox (SQLite + JSON), `gdesktop history/bookmarks --import`, `site:`.
+- Веб-история и закладки: ✅ Chrome/Edge/Firefox (SQLite + JSON), `poiskovik-cli history/bookmarks --import`, `site:`.
 - ✅ Стемминг рус/англ (Snowball): индекс и запросы нормализуются одинаково; поверхностные
   термины сохранены для точной подсветки сниппета.
 - ✅ Трей и глобальные хоткеи (Alt+Space, двойной пробел, Ctrl-Ctrl) — на Windows
@@ -94,7 +94,7 @@ core → tokenizer → indexer → search / storage → CLI / GUI
 | P1 `save` без fsync | `writer.get_ref().sync_all()` перед `rename` |
 | P1 watcher умирал на транзиентной ошибке сохранения | ошибка логируется, цикл продолжается |
 | P1 serve блокировался одним клиентом | поток на соединение + `read/write` таймауты 5 с; индекс в `Arc`; дочитывание заголовков до `\r\n\r\n`; интеграционный тест `tests/serve.rs` |
-| P2 `index` молча затирал повреждённый индекс | предупреждение в `gdesktop index` |
+| P2 `index` молча затирал повреждённый индекс | предупреждение в `poiskovik-cli index` |
 | P2 stale-размер при чтении | пост-проверка `bytes.len()` после `fs::read` |
 | P2 RTF codepage (`\ansicpg1251`) игнорировался | `decode_codepage` + таблицы CP1251/866/1250/1252 |
 | P2 UTF-16-файлы отбрасывались как бинарные | `decode_text` понимает BOM LE/BE; golden `c19` |

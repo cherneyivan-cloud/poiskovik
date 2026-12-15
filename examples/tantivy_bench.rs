@@ -2,17 +2,17 @@
 //!
 //! Запуск:
 //! ```text
-//! cargo run --release --example tantivy_bench -- "%LOCALAPPDATA%\gdesktop\index" [limit]
+//! cargo run --release --example tantivy_bench -- "%LOCALAPPDATA%\poiskovik\index" [limit]
 //! ```
 //! `limit` — сколько документов взять (0/пусто — все). Индекс пишется во временный каталог
-//! `%TEMP%\gdesktop_tantivy_bench`, исходный индекс не меняется.
+//! `%TEMP%\poiskovik_tantivy_bench`, исходный индекс не меняется.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gdesktop::search::SearchOptions;
-use gdesktop::search::tantivy_engine::{self, TantivyEngine};
-use gdesktop::storage;
+use poiskovik::search::SearchOptions;
+use poiskovik::search::tantivy_engine::{self, TantivyEngine};
+use poiskovik::storage;
 
 fn dir_size(path: &std::path::Path) -> u64 {
     let mut total = 0;
@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         content_bytes as f64 / (1024.0 * 1024.0)
     );
 
-    let bench = std::env::temp_dir().join("gdesktop_tantivy_bench");
+    let bench = std::env::temp_dir().join("poiskovik_tantivy_bench");
     let _ = std::fs::remove_dir_all(&bench);
     std::fs::create_dir_all(&bench)?;
 

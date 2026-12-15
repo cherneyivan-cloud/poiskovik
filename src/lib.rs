@@ -1,4 +1,4 @@
-//! `gdesktop` — Rust-аналог Google Desktop Search.
+//! `poiskovik` — Rust-аналог Google Desktop Search.
 //!
 //! Слои (см. `PLAN.md`):
 //! - [`core`] — модели данных (документ, категории);
@@ -19,5 +19,5 @@ pub mod tokenizer;
 pub mod update;
 pub mod web;
 
-/// Версия движка (показывается в `gdesktop status` и логах).
+/// Версия движка (показывается в `poiskovik-cli status` и логах).
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

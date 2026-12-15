@@ -46,7 +46,7 @@ def shot(desktop: Desktop, name: str) -> None:
 
 def main() -> int:
     gui = sorted((ROOT / "dist").glob("poiskovik-*/poiskovik.exe"))[-1]
-    cli = ROOT / "target" / "release" / "gdesktop.exe"
+    cli = ROOT / "target" / "release" / "poiskovik-cli.exe"
     base = Path(tempfile.mkdtemp(prefix="winuse_probe_"))
     corpus = base / "probe_corpus"
     corpus.mkdir()

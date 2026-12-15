@@ -1,7 +1,7 @@
 //! Фоновая индексация для GUI: потоковый Tantivy-проход и legacy-ветка.
 
-use gdesktop::search::Index;
-use gdesktop::storage;
+use poiskovik::search::Index;
+use poiskovik::storage;
 
 /// Список файлов прерванного скана считаем свежим сутки.
 const SCAN_LIST_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -10,18 +10,18 @@ const SCAN_LIST_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 pub(super) fn index_folders(
     dir: &std::path::Path,
     roots: &[String],
-    progress: &gdesktop::indexer::ScanProgress,
+    progress: &poiskovik::indexer::ScanProgress,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
     // По умолчанию — потоковая индексация в Tantivy: в памяти только метаданные,
     // без накопления текстов миллионов документов (иначе на 5 млн файлов
     // процесс разрастался до десятков гигабайт и останавливался).
-    if gdesktop::search::tantivy_engine::enabled() {
+    if poiskovik::search::tantivy_engine::enabled() {
         let summary =
-            gdesktop::indexer::streaming::index_folders_streaming(dir, roots, progress, cancel)?;
+            poiskovik::indexer::streaming::index_folders_streaming(dir, roots, progress, cancel)?;
         return Ok(summary.message());
     }
-    use gdesktop::indexer::{self, ScanConfig};
+    use poiskovik::indexer::{self, ScanConfig};
 
     // Межпроцессная блокировка: watch/CLI index не должны писаться параллельно.
     let _lock = storage::IndexLock::try_acquire(dir)
@@ -42,7 +42,7 @@ pub(super) fn index_folders(
     // сохраняем, чтобы следующий запуск не начинал обход с нуля.
     let files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
         Some(files) => {
-            gdesktop::mem::debug(&format!(
+            poiskovik::mem::debug(&format!(
                 "gui: список скана из кэша, {} файлов",
                 files.len()
             ));
@@ -91,16 +91,16 @@ pub(super) fn index_folders(
         ));
     }
     let documents = storage::merge_scanned(report.documents, previous);
-    gdesktop::mem::debug("gui: после merge");
+    poiskovik::mem::debug("gui: после merge");
     storage::save(dir, &documents).map_err(|e| format!("не удалось сохранить индекс: {e}"))?;
-    gdesktop::mem::debug("gui: после save(index.bin)");
+    poiskovik::mem::debug("gui: после save(index.bin)");
     let total_docs = documents.len();
-    if !gdesktop::search::tantivy_engine::enabled() {
+    if !poiskovik::search::tantivy_engine::enabled() {
         let snapshot = Index::build(documents);
-        gdesktop::mem::debug("gui: после Index::build");
+        poiskovik::mem::debug("gui: после Index::build");
         storage::save_index(dir, &snapshot)
             .map_err(|e| format!("не удалось сохранить снимок: {e}"))?;
-        gdesktop::mem::debug("gui: после save_index(postings.bin)");
+        poiskovik::mem::debug("gui: после save_index(postings.bin)");
     }
     // Проход завершён: список файлов больше не нужен, следующий скан обойдёт заново.
     storage::clear_scan_list(dir);
@@ -109,13 +109,13 @@ pub(super) fn index_folders(
         msg.push_str(&format!(
             " · бюджет текста исчерпан ({} МБ): часть файлов только по имени \
              (GDESKTOP_CONTENT_BUDGET_MB)",
-            gdesktop::indexer::default_content_budget() / (1024 * 1024)
+            poiskovik::indexer::default_content_budget() / (1024 * 1024)
         ));
     }
     if report.documents_capped {
         msg.push_str(&format!(
             " · достигнут лимит документов {} (GDESKTOP_MAX_DOCUMENTS)",
-            gdesktop::indexer::default_max_documents()
+            poiskovik::indexer::default_max_documents()
         ));
     }
     Ok(msg)

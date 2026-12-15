@@ -1,7 +1,7 @@
 # Кэш страниц браузеров (blockfile)
 
 Google Desktop умел искать по тексту страниц, которые вы уже открывали. У нас это делает
-`gdesktop cache`: читает HTTP-кэш Chrome/Edge и добавляет текст страниц в индекс.
+`poiskovik-cli cache`: читает HTTP-кэш Chrome/Edge и добавляет текст страниц в индекс.
 
 ## Что поддерживается
 
@@ -45,12 +45,12 @@ Google Desktop умел искать по тексту страниц, кото�
 
 ```powershell
 # показать страницы (Chrome + Edge по умолчанию)
-gdesktop cache --limit 50
+poiskovik-cli cache --limit 50
 
 # диагностика конкретного каталога
 cargo run --release --example cache_probe -- "C:\...\Cache_Data" 20
 
 # импорт и поиск по тексту страниц
-gdesktop cache --limit 500 --import
-gdesktop search "quota"
+poiskovik-cli cache --limit 500 --import
+poiskovik-cli search "quota"
 ```

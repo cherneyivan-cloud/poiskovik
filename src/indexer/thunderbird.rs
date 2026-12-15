@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn missing_db_is_reported() {
-        let dir = std::env::temp_dir().join("gdesktop_gloda_missing");
+        let dir = std::env::temp_dir().join("poiskovik_gloda_missing");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nope.sqlite");
         assert!(read_gloda(&path, 10).is_err());
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn profile_mbox_files_are_read() {
-        let dir = std::env::temp_dir().join("gdesktop_tb_profile");
+        let dir = std::env::temp_dir().join("poiskovik_tb_profile");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn profile_limit_stops_early() {
-        let dir = std::env::temp_dir().join("gdesktop_tb_limit");
+        let dir = std::env::temp_dir().join("poiskovik_tb_limit");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn empty_profile_is_reported() {
-        let dir = std::env::temp_dir().join("gdesktop_tb_empty");
+        let dir = std::env::temp_dir().join("poiskovik_tb_empty");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         assert!(read_profile_messages(&dir, 10).is_err());
