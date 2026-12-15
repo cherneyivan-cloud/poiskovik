@@ -23,6 +23,7 @@ use eframe::egui;
 use gdesktop::core::Category;
 use gdesktop::search::{Engine, Index, SearchHit, SearchOptions};
 use gdesktop::storage;
+use gdesktop::update::UpdateInfo;
 #[path = "gui/index_job.rs"]
 mod index_job;
 #[path = "gui/watcher.rs"]
@@ -56,6 +57,8 @@ enum Job {
     },
     /// Вотчер применил изменения файлов к индексу.
     IndexUpdated(String),
+    /// При запуске найдено более новое обновление на GitHub.
+    UpdateAvailable(UpdateInfo),
 }
 
 /// Результат фоновой загрузки индекса.
@@ -164,6 +167,8 @@ struct App {
     advanced_query: bool,
     /// Показать окно информации об индексе.
     show_info: bool,
+    /// Найденное при запуске обновление (фоновая проверка GitHub Releases).
+    update: Option<UpdateInfo>,
     /// Фильтр категорий в палитре (Все / PDF / Таблицы / Документы / DWG).
     filter: Filter,
     /// Фильтр по имени каталога (подстрока пути без имени файла).
@@ -255,6 +260,7 @@ impl App {
             auto_index: settings.auto_index,
             advanced_query: settings.advanced_query,
             show_info: false,
+            update: None,
             filter: Filter::All,
             dir_filter: String::new(),
             sort: SortMode::Relevance,
@@ -285,6 +291,16 @@ impl App {
         std::thread::spawn(move || {
             let state = load_index_state(&load_dir);
             let _ = load_tx.send(Job::Loaded(Box::new(state)));
+        });
+        // Проверка обновлений при запуске — в фоне, чтобы не задерживать окно;
+        // ошибки сети/API молча игнорируются.
+        let update_tx = app.job_tx.clone();
+        let update_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(info)) = gdesktop::update::check_for_update(APP_VERSION) {
+                let _ = update_tx.send(Job::UpdateAvailable(info));
+                update_ctx.request_repaint();
+            }
         });
         app.status = "Загрузка индекса…".to_string();
         app.icon_texture = Some(cc.egui_ctx.load_texture(
@@ -714,6 +730,15 @@ impl App {
                     self.open_in_browser();
                 }
                 ui.add_space(6.0);
+                if let Some(upd) = self.update.clone() {
+                    if menu_text(ui, &format!("Обновление {}", upd.version))
+                        .on_hover_text(format!("Скачать с GitHub: {}", upd.url))
+                        .clicked()
+                    {
+                        open_url(&upd.url);
+                    }
+                    ui.add_space(6.0);
+                }
                 ui.allocate_ui_with_layout(
                     egui::vec2(76.0, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1249,6 +1274,14 @@ impl App {
                         self.reload();
                     }
                     self.status = msg;
+                }
+                Job::UpdateAvailable(info) => {
+                    let version = info.version.clone();
+                    self.update = Some(info);
+                    if !self.indexing {
+                        self.status =
+                            format!("Доступно обновление {version} — скачать можно из шапки");
+                    }
                 }
             }
         }
@@ -2958,6 +2991,14 @@ impl eframe::App for App {
                                     .color(c_muted())
                                     .size(11.0),
                             );
+                            if let Some(upd) = self.update.clone()
+                                && ui
+                                    .button(format!("Скачать обновление {}", upd.version))
+                                    .on_hover_text(&upd.url)
+                                    .clicked()
+                            {
+                                open_url(&upd.url);
+                            }
                         });
                 });
             return;

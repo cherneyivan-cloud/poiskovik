@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "gdesktop"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "acadrust",
  "arc-swap",

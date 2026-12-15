@@ -16,6 +16,7 @@ pub mod panic_log;
 pub mod search;
 pub mod storage;
 pub mod tokenizer;
+pub mod update;
 pub mod web;
 
 /// Версия движка (показывается в `gdesktop status` и логах).
