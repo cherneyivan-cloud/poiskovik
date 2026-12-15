@@ -313,8 +313,8 @@ uv pip install --python .venv-winuse\Scripts\python.exe windows-use
 Скриншоты — в `target/ui-winuse/`. Каталог `.venv-winuse` — только для разработки,
 в поставку не входит.
 
-CI: `.github/workflows/ci.yml` — `fmt`, `clippy -D warnings`, `test` на Linux и Windows,
-плюс smoke-бенч; на Windows дополнительно `clippy --features gui`.
+Проверки: scripts/gate.ps1 (mt + clippy -D warnings + тесты), scripts/perf_gate.ps1 (синтетический перфоманс-гейт), scripts/ui_test_winuse.py (UI-тест Windows-Use).
+Релизы: <https://github.com/cherneyivan-cloud/poiskovik/releases/latest>.
 
 Безопасность и приватность: см. [`SECURITY.md`](SECURITY.md) — всё работает локально,
 сетевых запросов нет.
