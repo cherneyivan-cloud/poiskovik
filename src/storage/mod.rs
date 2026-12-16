@@ -436,27 +436,71 @@ pub fn indexing_roots(dir: &Path) -> Vec<String> {
     load_roots(dir)
 }
 
-/// Корни по умолчанию для первой настройки: диск системы и папка пользователя.
+/// Корни локальных дисков (фиксированных и съёмных) без сетевых и CD-приводов.
+#[cfg(windows)]
+fn local_drive_roots() -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+
+    let mut buf: Vec<u16> = vec![0; 256];
+    let len = loop {
+        // SAFETY: buf — валидный буфер; API пишет NUL-разделённые строки.
+        let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
+        if len == 0 {
+            return Vec::new();
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            break len;
+        }
+        buf.resize(len + 1, 0);
+    };
+    let mut roots = Vec::new();
+    for raw in buf[..len].split(|&c| c == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let name = String::from_utf16_lossy(raw);
+        let mut wide: Vec<u16> = raw.to_vec();
+        wide.push(0);
+        // SAFETY: wide — NUL-терминированная строка вида `C:\`.
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if (kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE) && Path::new(&name).is_dir() {
+            roots.push(name);
+        }
+    }
+    roots
+}
+
+/// Корни по умолчанию для первой настройки: все локальные диски (без сетевых
+/// и CD-приводов) и отдельно папка пользователя.
 ///
-/// Так ведёт себя исходный GDS при первом запуске («индексировать этот компьютер»).
-/// Сам каталог пользователя вложен в диск, поэтому при обходе вложенные корни
-/// схлопываются (см. `crawl::collect_files`), чтобы не сканировать дважды.
+/// Системные каталоги Windows (`Windows`, `Program Files`, `ProgramData` и т. п.)
+/// пропускаются сканером (`DEFAULT_SKIP_DIRS` + скрытые системные объекты).
+/// Папка пользователя вложена в системный диск и при обходе схлопывается
+/// (`crawl::dedupe_nested_roots`), чтобы не сканировать дважды, но в списке
+/// настроек показывается отдельным пунктом.
 pub fn default_index_roots() -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
 
     #[cfg(windows)]
     {
-        if let Some(drive) = std::env::var_os("SystemDrive") {
-            let mut root = drive
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string();
-            root.push('\\');
-            if Path::new(&root).is_dir() {
-                roots.push(root);
+        roots.extend(local_drive_roots());
+        // Если перечисление дисков недоступно — хотя бы системный диск.
+        if roots.is_empty() {
+            if let Some(drive) = std::env::var_os("SystemDrive") {
+                let mut root = drive
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_string();
+                root.push('\\');
+                if Path::new(&root).is_dir() {
+                    roots.push(root);
+                }
+            } else if Path::new("C:\\").is_dir() {
+                roots.push("C:\\".to_string());
             }
-        } else if Path::new("C:\\").is_dir() {
-            roots.push("C:\\".to_string());
         }
     }
 
@@ -471,7 +515,15 @@ pub fn default_index_roots() -> Vec<String> {
     {
         roots.push(home.display().to_string());
     }
-    roots.dedup();
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|root| {
+        let key = if cfg!(windows) {
+            root.to_lowercase()
+        } else {
+            root.clone()
+        };
+        seen.insert(key)
+    });
     roots
 }
 
@@ -1460,11 +1512,59 @@ mod tests {
     fn default_roots_point_to_existing_directories() {
         let roots = default_index_roots();
         assert!(!roots.is_empty(), "должны быть корни по умолчанию");
+        let mut unique = roots.clone();
+        unique.sort();
+        let count = unique.len();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            count,
+            "корни по умолчанию не должны повторяться"
+        );
         for root in &roots {
             assert!(
                 Path::new(root).is_dir(),
                 "корень по умолчанию должен существовать: {root}"
             );
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        if let Some(home) = home {
+            let home = home.display().to_string();
+            assert!(
+                roots.iter().any(|r| r.eq_ignore_ascii_case(&home)),
+                "папка пользователя {home} должна быть в корнях отдельно"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+            const DRIVE_REMOVABLE: u32 = 2;
+            const DRIVE_FIXED: u32 = 3;
+            let drives = local_drive_roots();
+            assert!(
+                !drives.is_empty(),
+                "должен найтись хотя бы один локальный диск"
+            );
+            for drive in &drives {
+                assert!(
+                    roots.iter().any(|r| r.eq_ignore_ascii_case(drive)),
+                    "локальный диск {drive} должен предлагаться по умолчанию"
+                );
+            }
+            for root in &roots {
+                if root.len() == 3 && root.ends_with(":\\") {
+                    let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+                    // SAFETY: wide — валидная NUL-терминированная строка.
+                    let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+                    assert!(
+                        kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE,
+                        "сетевые/CD-приводы не должны попадать в корни: {root} (тип {kind})"
+                    );
+                }
+            }
         }
     }
 

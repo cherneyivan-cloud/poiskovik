@@ -45,6 +45,27 @@ pub fn collect_files_limited(
 /// `discovered` вызывается на каждый найденный файл (прогресс во время долгого обхода
 /// сетевой папки), `cancel` проверяется на каждом шаге — обход прекращается сразу.
 /// Возвращает `(файлы, обход_прерван_лимитом, отменено)`.
+/// Скрытые системные объекты Windows (например, `pagefile.sys`, `System Volume
+/// Information`, `$Recycle.Bin`) помечены одновременно Hidden и System.
+#[cfg(windows)]
+fn is_windows_system_entry(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    entry
+        .metadata()
+        .map(|meta| {
+            let attrs = meta.file_attributes();
+            attrs & FILE_ATTRIBUTE_HIDDEN != 0 && attrs & FILE_ATTRIBUTE_SYSTEM != 0
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_windows_system_entry(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
 pub fn collect_files_controlled(
     roots: &[PathBuf],
     opts: &CrawlOptions,
@@ -89,7 +110,7 @@ pub fn collect_files_controlled(
                 continue;
             };
             // follow_links(false): ссылки/точки монтирования не разворачиваем.
-            if file_type.is_symlink() {
+            if file_type.is_symlink() || is_windows_system_entry(&entry) {
                 continue;
             }
             if file_type.is_dir() {
@@ -310,6 +331,50 @@ mod tests {
             })
             .collect();
         assert_eq!(rel, vec!["a.txt", "sub/b.txt", "sub/deep/d.txt"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_files_and_dirs_are_skipped() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
+        };
+        fn set_attrs(path: &std::path::Path, attrs: u32) {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: wide — валидная NUL-терминированная строка пути.
+            let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attrs) };
+            assert_ne!(ok, 0, "SetFileAttributesW для {}", path.display());
+        }
+        let base = std::env::temp_dir().join(format!(
+            "poiskovik_crawl_system_attrs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys_dir = base.join("System Volume Information");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        let pagefile = base.join("pagefile.sys");
+        std::fs::write(&pagefile, "x").unwrap();
+        std::fs::write(sys_dir.join("hidden.txt"), "x").unwrap();
+        let sys_attrs = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        set_attrs(&pagefile, sys_attrs);
+        set_attrs(&sys_dir, sys_attrs);
+        let (files, _, _) = collect_files_controlled(
+            std::slice::from_ref(&base),
+            &CrawlOptions::default(),
+            usize::MAX,
+            None,
+            None,
+        );
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string()]);
+        set_attrs(&pagefile, FILE_ATTRIBUTE_NORMAL);
+        set_attrs(&sys_dir, FILE_ATTRIBUTE_NORMAL);
         let _ = std::fs::remove_dir_all(&base);
     }
 
