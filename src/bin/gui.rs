@@ -822,12 +822,7 @@ impl App {
                     self.close_window(ctx);
                 }
                 ui.add_space(4.0);
-                let theme_note = if is_dark() {
-                    "Тема: Тёмная"
-                } else {
-                    "Тема: Светлая"
-                };
-                if menu_item_note(ui, MenuIcon::Gear, "Настройки", theme_note)
+                if menu_item(ui, MenuIcon::Gear, "Настройки")
                     .on_hover_text("Папки, тема, индекс")
                     .clicked()
                 {
@@ -2587,57 +2582,6 @@ fn draw_arrows(ui: &mut egui::Ui) {
     );
 }
 
-/// Пункт меню шапки с иконкой, подписью и приглушённой пометкой справа
-/// (например, «Настройки» · «Тема: Светлая»).
-fn menu_item_note(ui: &mut egui::Ui, icon: MenuIcon, text: &str, note: &str) -> egui::Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), c_text());
-    let note_color = if is_dark() {
-        egui::Color32::from_rgb(148, 163, 184)
-    } else {
-        egui::Color32::from_rgb(100, 116, 139)
-    };
-    let note_galley = ui.painter().layout_no_wrap(
-        note.to_owned(),
-        egui::FontId::proportional(11.0),
-        note_color,
-    );
-    let icon_w = 14.0;
-    let gap = 4.0;
-    let gap2 = 6.0;
-    let pad_x = 8.0;
-    let w = pad_x * 2.0 + icon_w + gap + galley.size().x + gap2 + note_galley.size().x;
-    let h = (galley.size().y.max(note_galley.size().y) + 12.0).max(26.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::Rounding::same(10.0), c_hover());
-    }
-    let cy = rect.center().y;
-    let icon_center = egui::pos2(rect.left() + pad_x + icon_w / 2.0, cy);
-    let p = ui.painter();
-    match icon {
-        MenuIcon::Globe => draw_globe_at(p, icon_center),
-        MenuIcon::Gear => draw_gear_at(p, icon_center),
-    }
-    let text_x = rect.left() + pad_x + icon_w + gap;
-    p.galley(
-        egui::pos2(text_x, cy - galley.size().y / 2.0),
-        galley.clone(),
-        c_text(),
-    );
-    p.galley(
-        egui::pos2(
-            text_x + galley.size().x + gap2,
-            cy - note_galley.size().y / 2.0,
-        ),
-        note_galley,
-        note_color,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// Пункт меню в шапке — плоский текст с мягким hover; кликабельна вся строка.
 fn menu_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let galley =
@@ -2679,6 +2623,18 @@ fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
         .show(ui, |ui| ui.label(label))
         .response
         .interact(egui::Sense::click())
+}
+
+/// Заголовок логического блока настроек («Системные», «Настройки поиска»).
+fn settings_section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(title)
+            .size(14.5)
+            .strong()
+            .color(c_text()),
+    );
+    ui.add_space(4.0);
 }
 
 /// Кнопка «Назад» для панели настроек.
@@ -3298,14 +3254,78 @@ impl eframe::App for App {
                                     self.edit_roots = false;
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new("Настройки")
                                     .size(20.0)
                                     .strong()
                                     .color(c_text()),
                             );
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                            // ==== Системные ====
+                            settings_section(ui, "Системные");
+                            let autostart = ui
+                                .checkbox(
+                                    &mut self.autostart,
+                                    "Запускать при входе в Windows (автозапуск)",
+                                )
+                                .on_hover_text(
+                                    "Автоматически запускать Поисковик после входа в систему",
+                                );
+                            if autostart.changed() {
+                                match poiskovik::autostart::set_enabled(self.autostart) {
+                                    Ok(()) => {
+                                        let mut settings = storage::load_settings(&index_dir);
+                                        settings.autostart = self.autostart;
+                                        let _ = storage::save_settings(&index_dir, &settings);
+                                        self.status = if self.autostart {
+                                            "Автозапуск при входе в Windows включён".to_string()
+                                        } else {
+                                            "Автозапуск при входе в Windows выключен".to_string()
+                                        };
+                                    }
+                                    Err(e) => {
+                                        self.autostart = !self.autostart;
+                                        self.status =
+                                            format!("Не удалось изменить автозапуск: {e}");
+                                    }
+                                }
+                            }
+                            let prevent_sleep = ui
+                                .checkbox(
+                                    &mut self.prevent_sleep,
+                                    "Не переходить в спящий режим до окончания индексации",
+                                )
+                                .on_hover_text(
+                                    "Система не уйдёт в сон, пока идёт индексация; экран может гаснуть",
+                                );
+                            if prevent_sleep.changed() {
+                                let mut settings = storage::load_settings(&index_dir);
+                                settings.prevent_sleep = self.prevent_sleep;
+                                let _ = storage::save_settings(&index_dir, &settings);
+                                self.sync_sleep_guard();
+                            }
+                            ui.horizontal(|ui| {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                draw_theme_at(ui.painter(), rect.center(), self.dark);
+                                let mut dark = self.dark;
+                                if ui.checkbox(&mut dark, "Тёмная тема").changed() {
+                                    self.set_theme(ctx, dark);
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+
+                            // ==== Настройки поиска ====
+                            settings_section(ui, "Настройки поиска");
                             ui.label(
                                 egui::RichText::new(
                                     "Папки для индексирования. Добавьте их кнопкой или впишите по одной в строке:",
@@ -3313,7 +3333,7 @@ impl eframe::App for App {
                                 .color(c_muted())
                                 .size(12.5),
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
 
                             // Список выбранных папок с удалением и статусом индекса.
                             let roots = parse_roots(&self.settings_text);
@@ -3423,47 +3443,6 @@ impl eframe::App for App {
                                 &mut self.auto_index,
                                 "Обновлять индекс при простое компьютера (≥ 10 минут)",
                             );
-                            let prevent_sleep = ui
-                                .checkbox(
-                                    &mut self.prevent_sleep,
-                                    "Не переходить в спящий режим до окончания индексации",
-                                )
-                                .on_hover_text(
-                                    "Система не уйдёт в сон, пока идёт индексация; экран может гаснуть",
-                                );
-                            if prevent_sleep.changed() {
-                                let mut settings = storage::load_settings(&index_dir);
-                                settings.prevent_sleep = self.prevent_sleep;
-                                let _ = storage::save_settings(&index_dir, &settings);
-                                self.sync_sleep_guard();
-                            }
-                            let autostart = ui
-                                .checkbox(
-                                    &mut self.autostart,
-                                    "Запускать при входе в Windows (автозапуск)",
-                                )
-                                .on_hover_text(
-                                    "Автоматически запускать Поисковик после входа в систему",
-                                );
-                            if autostart.changed() {
-                                match poiskovik::autostart::set_enabled(self.autostart) {
-                                    Ok(()) => {
-                                        let mut settings = storage::load_settings(&index_dir);
-                                        settings.autostart = self.autostart;
-                                        let _ = storage::save_settings(&index_dir, &settings);
-                                        self.status = if self.autostart {
-                                            "Автозапуск при входе в Windows включён".to_string()
-                                        } else {
-                                            "Автозапуск при входе в Windows выключен".to_string()
-                                        };
-                                    }
-                                    Err(e) => {
-                                        self.autostart = !self.autostart;
-                                        self.status =
-                                            format!("Не удалось изменить автозапуск: {e}");
-                                    }
-                                }
-                            }
                             let advanced = ui
                                 .checkbox(
                                     &mut self.advanced_query,
@@ -3480,18 +3459,8 @@ impl eframe::App for App {
                                 let _ = storage::save_settings(&index_dir, &settings);
                                 self.run_search();
                             }
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                draw_theme_at(ui.painter(), rect.center(), self.dark);
-                                let mut dark = self.dark;
-                                if ui.checkbox(&mut dark, "Тёмная тема").changed() {
-                                    self.set_theme(ctx, dark);
-                                }
-                            });
+                            ui.add_space(6.0);
+                            ui.separator();
                             // Прогресс индексации: проценты и счётчики файлов.
                             if self.indexing {
                                 ui.label("Индексация:");
@@ -3629,6 +3598,7 @@ impl eframe::App for App {
                                     open_url(&upd.url);
                                 }
                             }
+                                });
                         });
                 });
             return;
