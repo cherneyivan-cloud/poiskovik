@@ -598,7 +598,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             import,
             json,
         } => run_cache(cache_dir.as_deref(), limit, assets, import, json, &dir),
-        Command::Autostart { action } => run_autostart(&action),
+        Command::Autostart { action } => run_autostart(&action, &dir),
         Command::Pst {
             file,
             limit,
@@ -1119,62 +1119,32 @@ fn run_history(
 }
 
 /// Управление автозапуском при входе (Windows: `HKCU\...\CurrentVersion\Run`).
-fn run_autostart(action: &str) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe()?;
-        // Автозапуск должен поднимать трей/GUI, а не CLI: если рядом лежит
-        // poiskovik.exe — регистрируем его.
-        let mut launch = exe.clone();
-        if let Some(dir) = exe.parent() {
-            let gui = dir.join("poiskovik.exe");
-            if gui.exists() {
-                launch = gui;
+fn run_autostart(action: &str, dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        "on" => match poiskovik::autostart::enable() {
+            Ok(()) => {
+                let exe = poiskovik::autostart::launch_executable()?;
+                println!("Автозапуск включён: {}", exe.display());
+                let mut settings = storage::load_settings(dir);
+                settings.autostart = true;
+                let _ = storage::save_settings(dir, &settings);
             }
-        }
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        match action {
-            "on" => {
-                let status = std::process::Command::new("reg")
-                    .args(["add", key, "/v", "poiskovik", "/t", "REG_SZ", "/d"])
-                    .arg(launch.as_os_str())
-                    .arg("/f")
-                    .status()?;
-                if status.success() {
-                    println!("Автозапуск включён: {}", launch.display());
-                } else {
-                    println!("Не удалось включить автозапуск");
-                }
+            Err(e) => println!("Не удалось включить автозапуск: {e}"),
+        },
+        "off" => match poiskovik::autostart::disable() {
+            Ok(()) => {
+                println!("Автозапуск выключен");
+                let mut settings = storage::load_settings(dir);
+                settings.autostart = false;
+                let _ = storage::save_settings(dir, &settings);
             }
-            "off" => {
-                let status = std::process::Command::new("reg")
-                    .args(["delete", key, "/v", "poiskovik", "/f"])
-                    .status()?;
-                if status.success() {
-                    println!("Автозапуск выключен");
-                } else {
-                    println!("Автозапуск не был включён");
-                }
-            }
-            _ => {
-                let output = std::process::Command::new("reg")
-                    .args(["query", key, "/v", "poiskovik"])
-                    .output()?;
-                println!(
-                    "Автозапуск: {}",
-                    if output.status.success() {
-                        "включён"
-                    } else {
-                        "выключен"
-                    }
-                );
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = action;
-        println!("Автозапуск поддерживается только на Windows");
+            Err(e) => println!("Не удалось выключить автозапуск: {e}"),
+        },
+        _ => match poiskovik::autostart::stored_command() {
+            Ok(Some(command)) => println!("Автозапуск: включён ({command})"),
+            Ok(None) => println!("Автозапуск: выключен"),
+            Err(e) => println!("Автозапуск: неизвестно ({e})"),
+        },
     }
     Ok(())
 }

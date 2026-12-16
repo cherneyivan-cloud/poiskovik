@@ -383,6 +383,9 @@ pub struct Settings {
     /// Не давать системе уходить в спящий режим, пока идёт индексация (GUI).
     #[serde(default = "default_true")]
     pub prevent_sleep: bool,
+    /// Запускать приложение при входе в Windows (GUI/CLI autostart).
+    #[serde(default = "default_true")]
+    pub autostart: bool,
 }
 
 fn default_true() -> bool {
@@ -397,6 +400,7 @@ impl Default for Settings {
             dark_theme: false,
             advanced_query: true,
             prevent_sleep: true,
+            autostart: true,
         }
     }
 }
@@ -1592,6 +1596,8 @@ mod tests {
         let settings = load_settings(&dir);
         assert_eq!(settings.roots, vec!["C:\\a".to_string()]);
         assert!(settings.auto_index);
+        assert!(settings.prevent_sleep);
+        assert!(settings.autostart, "автозапуск по умолчанию включён");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2031,6 +2037,7 @@ mod tests {
             dark_theme: false,
             advanced_query: true,
             prevent_sleep: true,
+            autostart: true,
         };
         save_settings(&dir, &settings).unwrap();
         assert_eq!(load_settings(&dir), settings);

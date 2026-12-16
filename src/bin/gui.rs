@@ -179,6 +179,8 @@ struct App {
     pending_update_since: Option<std::time::Instant>,
     /// Не давать системе уходить в сон, пока идёт индексация.
     prevent_sleep: bool,
+    /// Запускать «Поисковик» при входе в Windows (автозапуск).
+    autostart: bool,
     /// Активен ли сейчас запрос `SetThreadExecutionState`.
     sleep_guard_active: bool,
     /// Время последнего кадра update() — для обнаружения пробуждения после сна.
@@ -241,6 +243,7 @@ impl App {
         let (job_tx, job_rx) = std::sync::mpsc::channel();
         let settings = storage::load_settings(&storage::index_dir());
         install_theme(&cc.egui_ctx, settings.dark_theme);
+        sync_autostart_on_startup(settings.autostart);
 
         let mut app = Self {
             query,
@@ -277,6 +280,7 @@ impl App {
             pending_update: None,
             pending_update_since: None,
             prevent_sleep: settings.prevent_sleep,
+            autostart: settings.autostart,
             sleep_guard_active: false,
             last_wall_tick: Some(std::time::SystemTime::now()),
             filter: Filter::All,
@@ -2936,6 +2940,35 @@ fn hit_actions(ui: &mut egui::Ui, path: &str, open_selected: &mut Option<String>
     }
 }
 
+/// Синхронизирует автозапуск при старте установленной/портативной копии.
+///
+/// Пропускаем тестовые/упаковочные запуски (`GDESKTOP_INDEX_DIR`, `target`,
+/// `dist`), чтобы не прописать в `HKCU\...\Run` временную копию.
+#[cfg(windows)]
+fn sync_autostart_on_startup(enabled: bool) {
+    if std::env::var_os("GDESKTOP_INDEX_DIR").is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("\\target\\") || lower.contains("\\dist\\") {
+        return;
+    }
+    let result = if enabled {
+        poiskovik::autostart::enable_for(&exe)
+    } else {
+        poiskovik::autostart::disable()
+    };
+    if let Err(e) = result {
+        eprintln!("autostart: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_autostart_on_startup(_enabled: bool) {}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_pending_update(ctx);
@@ -3150,6 +3183,33 @@ impl eframe::App for App {
                                 let _ = storage::save_settings(&index_dir, &settings);
                                 self.sync_sleep_guard();
                             }
+                            let autostart = ui
+                                .checkbox(
+                                    &mut self.autostart,
+                                    "Запускать при входе в Windows (автозапуск)",
+                                )
+                                .on_hover_text(
+                                    "Автоматически запускать Поисковик после входа в систему",
+                                );
+                            if autostart.changed() {
+                                match poiskovik::autostart::set_enabled(self.autostart) {
+                                    Ok(()) => {
+                                        let mut settings = storage::load_settings(&index_dir);
+                                        settings.autostart = self.autostart;
+                                        let _ = storage::save_settings(&index_dir, &settings);
+                                        self.status = if self.autostart {
+                                            "Автозапуск при входе в Windows включён".to_string()
+                                        } else {
+                                            "Автозапуск при входе в Windows выключен".to_string()
+                                        };
+                                    }
+                                    Err(e) => {
+                                        self.autostart = !self.autostart;
+                                        self.status =
+                                            format!("Не удалось изменить автозапуск: {e}");
+                                    }
+                                }
+                            }
                             let advanced = ui
                                 .checkbox(
                                     &mut self.advanced_query,
@@ -3224,6 +3284,7 @@ impl eframe::App for App {
                                         settings.auto_index = self.auto_index;
                                         settings.advanced_query = self.advanced_query;
                                         settings.prevent_sleep = self.prevent_sleep;
+                                        settings.autostart = self.autostart;
                                         if let Err(e) =
                                             storage::save_settings(&index_dir, &settings)
                                         {
@@ -3250,6 +3311,7 @@ impl eframe::App for App {
                                         settings.auto_index = self.auto_index;
                                         settings.advanced_query = self.advanced_query;
                                         settings.prevent_sleep = self.prevent_sleep;
+                                        settings.autostart = self.autostart;
                                         if let Err(e) =
                                             storage::save_settings(&index_dir, &settings)
                                         {

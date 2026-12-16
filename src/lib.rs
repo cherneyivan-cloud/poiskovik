@@ -8,6 +8,7 @@
 //! - [`storage`] — персистентный индекс (фаза 3–4);
 //! - [`hotkeys`] — распознавание глобальных хоткеев (общее для всех ОС).
 
+pub mod autostart;
 pub mod core;
 pub mod hotkeys;
 pub mod indexer;
