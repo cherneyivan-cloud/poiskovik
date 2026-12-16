@@ -218,7 +218,6 @@ struct App {
     visible: bool,
     #[cfg(not(windows))]
     hotkey_rx: Receiver<Signal>,
-    #[expect(dead_code, reason = "держим трей-иконку живой")]
     tray: Option<tray_icon::TrayIcon>,
     menu_search: Option<tray_icon::menu::MenuId>,
     menu_reload: Option<tray_icon::menu::MenuId>,
@@ -1255,6 +1254,33 @@ impl App {
         });
     }
 
+    /// Полный выход из приложения по пункту трея «Выход».
+    ///
+    /// Останавливает вотчер/индексацию, убирает иконку трея и завершает процесс,
+    /// не полагаясь на доставку `ViewportCommand::Close` скрытому окну.
+    fn quit_app(&mut self) -> ! {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.watcher = None;
+        if self.indexing {
+            // Даём фоновой индексации коротко дописать уже обработанный батч.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < deadline {
+                match self.job_rx.try_recv() {
+                    Ok(Job::Indexed(_)) => break,
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        self.tray = None;
+        std::process::exit(0);
+    }
+
     /// Перечитывает индекс с диска и обновляет строку статуса.
     fn reload(&mut self) {
         let state = load_index_state(&storage::index_dir());
@@ -1512,7 +1538,9 @@ impl App {
             } else if Some(&event.id) == self.menu_settings.as_ref() {
                 self.open_settings();
             } else if Some(&event.id) == self.menu_quit.as_ref() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // Выход из трея завершает процесс сразу: окно может быть скрыто,
+                // и `ViewportCommand::Close` для скрытого окна не доходит до winit.
+                self.quit_app();
             }
         }
     }
