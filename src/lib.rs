@@ -10,6 +10,7 @@
 
 pub mod autostart;
 pub mod core;
+pub mod format;
 pub mod hotkeys;
 pub mod indexer;
 pub mod mem;

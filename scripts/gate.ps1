@@ -5,12 +5,12 @@ Write-Host "== cargo fmt --check =="
 cargo fmt --check
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
-Write-Host "== cargo clippy -D warnings =="
-cargo clippy --all-targets -- -D warnings
+Write-Host "== cargo clippy -D warnings (с GUI) =="
+cargo clippy --features gui --all-targets -- -D warnings
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
-Write-Host "== cargo test =="
-cargo test
+Write-Host "== cargo test (с GUI) =="
+cargo test --features gui
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "gate: OK"

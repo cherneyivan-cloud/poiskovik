@@ -7,7 +7,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use crate::core::Category;
 use crate::search::{Engine, Ranking, SearchHit, SearchOptions};
 use crate::storage;
 /// Локальный HTTP-API: `GET /search?q=...&format=xml`, как у оригинала (127.0.0.1:4664).
@@ -412,7 +411,7 @@ select{border:1px solid #d7dee9;background:#fff;border-radius:8px;padding:6px 9p
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
             let (badge_cls, badge_text) = web_badge(&ext);
-            let kind = web_snippet_kind(&hit.file_name, hit.category);
+            let kind = snippet_kind(&hit.file_name, hit.category);
             let title = highlight_terms_html(&hit.title, query);
             let snippet = highlight_terms_html(&hit.snippet_plain, query);
             let path = html_escape(&hit.path);
@@ -437,7 +436,7 @@ select{border:1px solid #d7dee9;background:#fff;border-radius:8px;padding:6px 9p
 "#,
                 mtime = hit.mtime_ms,
                 size = hit.size,
-                human = human_size_web(hit.size),
+                human = human_size(hit.size),
                 date = format_date_ms(hit.mtime_ms),
             ));
             if !hit.snippet_plain.trim().is_empty() {
@@ -536,6 +535,8 @@ if(hits.length)apply();
         .replace("__TOTAL__", &total.to_string())
 }
 
+use crate::format::{format_date_ms, human_size, snippet_kind};
+
 /// Иконка/класс бейджа по расширению.
 fn web_badge(ext: &str) -> (&'static str, &'static str) {
     match ext {
@@ -545,28 +546,6 @@ fn web_badge(ext: &str) -> (&'static str, &'static str) {
         "doc" | "docx" | "rtf" | "odt" => ("b-word", "DOCX"),
         "dwg" | "dxf" => ("b-cad", "DWG"),
         _ => ("b-file", "FILE"),
-    }
-}
-
-/// Подпись контекста фрагмента для веб-карточки.
-fn web_snippet_kind(name: &str, category: Category) -> &'static str {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match category {
-        Category::Email => "Письмо",
-        Category::Task => "Задача",
-        Category::Calendar => "Встреча",
-        Category::Contact => "Контакт",
-        Category::Web => "Страница",
-        _ => match ext.as_str() {
-            "mpp" => "Задача",
-            "xls" | "xlsx" | "xlsm" | "ods" | "csv" | "tsv" => "Лист",
-            "dwg" | "dxf" => "Слой / аннотация",
-            "pdf" | "doc" | "docx" | "odt" | "rtf" | "ppt" | "pptx" | "odp" => "Раздел",
-            _ => "Строка",
-        },
     }
 }
 
@@ -625,48 +604,6 @@ fn highlight_terms_html(text: &str, query: &str) -> String {
         out.push_str(&html_escape(&text[pos..]));
     }
     out
-}
-
-/// Человекочитаемый размер файла для веб-карточки.
-fn human_size_web(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    let b = bytes as f64;
-    if b < KB {
-        format!("{bytes} Б")
-    } else if b < KB * KB {
-        format!("{:.1} КБ", b / KB)
-    } else if b < KB * KB * KB {
-        format!("{:.1} МБ", b / (KB * KB))
-    } else {
-        format!("{:.1} ГБ", b / (KB * KB * KB))
-    }
-}
-
-/// Дата epoch-мс → `дд.мм.гггг` (локальное время для отображения).
-fn format_date_ms(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".to_string();
-    }
-    let secs = ms / 1000;
-    let days = secs.div_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let _ = secs.rem_euclid(86_400);
-    format!("{d:02}.{m:02}.{y}")
-}
-
-/// Дни от 1970-01-01 → (год, месяц, день) по алгоритму Хауарда Хиннанта.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
 }
 
 /// URL-кодирование значения (для ссылок `/api/open?...`).
@@ -1210,6 +1147,7 @@ pub fn icon_for(category: crate::core::Category) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::Category;
 
     fn hit() -> SearchHit {
         SearchHit {

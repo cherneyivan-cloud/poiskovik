@@ -5,10 +5,12 @@
 //! машине нет).
 //!
 //! Поддержано: страницы кратные степени двойки, UTF-8/UTF-16-текст, overflow-страницы,
-//! b-tree таблиц (leaf/interior). Не поддержано: индексы (не нужны), WAL-незакоммиченные
-//! данные (читаем основной файл).
+//! b-tree таблиц (leaf/interior), закоммиченные кадры `-wal` (читаются постранично,
+//! без загрузки базы или WAL в память и без внешнего `sqlite3.exe`). Не поддержано:
+//! индексы (не нужны) и незакоммиченный хвост WAL (он и не должен быть виден).
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Запись истории.
@@ -49,91 +51,118 @@ impl Val {
 }
 
 /// Читатель файла SQLite (только чтение, без индексов).
+///
+/// Файл не загружается целиком: страницы читаются с диска по мере обхода
+/// b-tree (и только те, что нужны таблице), поэтому память не растёт с размером
+/// базы. Для каждой страницы выполняется один seek+read_exact.
+/// Индекс закоммиченных страниц WAL: страница → смещение её образа в `-wal`.
+///
+/// WAL читается без загрузки в память и без внешнего `sqlite3.exe`: берутся
+/// только кадры с солью текущей генерации, а изменения применяются лишь после
+/// кадра с ненулевым `db_size` (признак commit).
+struct WalIndex {
+    file: fs::File,
+    pages: std::collections::HashMap<u32, u64>,
+    db_pages: u32,
+}
+
 struct SqliteReader {
-    data: Vec<u8>,
+    file: fs::File,
+    len: u64,
     page_size: usize,
     usable: usize,
     encoding: u16,
+    wal: Option<WalIndex>,
 }
 
 impl SqliteReader {
     fn open(path: &Path) -> Result<Self, String> {
-        // Не читаем гигантские базы целиком: это внешний (недоверенный) файл.
-        const MAX_DB_BYTES: u64 = 512 * 1024 * 1024;
-        if let Ok(meta) = fs::metadata(path)
-            && meta.len() > MAX_DB_BYTES
-        {
+        // Не открываем гигантские базы как внешний (недоверенный) файл.
+        const MAX_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        let mut file = fs::File::open(path).map_err(|e| format!("{path:?}: {e}"))?;
+        let len = file.metadata().map_err(|e| format!("{path:?}: {e}"))?.len();
+        if len > MAX_DB_BYTES {
             return Err(format!(
-                "база слишком большая: {} байт (лимит {MAX_DB_BYTES})",
-                meta.len()
+                "база слишком большая: {len} байт (лимит {MAX_DB_BYTES})"
             ));
         }
-        let data = fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
-        if data.len() < 100 || &data[..16] != b"SQLite format 3\0" {
+        let mut header = [0u8; 100];
+        file.read_exact(&mut header)
+            .map_err(|_| "слишком короткий заголовок SQLite".to_string())?;
+        if &header[..16] != b"SQLite format 3\0" {
             return Err("не SQLite-файл".into());
         }
-        let mut page_size = u16::from_be_bytes([data[16], data[17]]) as usize;
+        let mut page_size = u16::from_be_bytes([header[16], header[17]]) as usize;
         if page_size == 1 {
             page_size = 65536;
         }
         if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
             return Err(format!("некорректный размер страницы: {page_size}"));
         }
-        let reserved = data[20] as usize;
-        let usable = page_size - reserved;
-        let encoding = u32::from_be_bytes([data[56], data[57], data[58], data[59]]);
+        let reserved = header[20] as usize;
+        let usable = page_size
+            .checked_sub(reserved)
+            .filter(|u| *u >= 4)
+            .ok_or_else(|| "некорректный зарезервированный размер страницы".to_string())?;
+        let encoding = u32::from_be_bytes([header[56], header[57], header[58], header[59]]);
         let encoding = match encoding {
             2 => 2,
             3 => 3,
             _ => 1,
         };
+        let wal = open_wal_index(path, page_size);
+        let len = wal
+            .as_ref()
+            .map(|w| len.max(u64::from(w.db_pages) * page_size as u64))
+            .unwrap_or(len);
         Ok(Self {
-            data,
+            file,
+            len,
             page_size,
             usable,
             encoding,
+            wal,
         })
     }
 
-    fn page(&self, page_no: u32) -> Option<&[u8]> {
+    /// Читает одну страницу файла (номер с 1) в отдельный буфер.
+    ///
+    /// Если страница есть в закоммиченной части WAL — берём её оттуда,
+    /// иначе читаем основной файл базы.
+    fn page(&mut self, page_no: u32) -> Option<Vec<u8>> {
         if page_no == 0 {
             return None;
         }
-        let start = (page_no as usize - 1) * self.page_size;
-        let end = start + self.page_size;
-        if end <= self.data.len() {
-            Some(&self.data[start..end])
-        } else {
-            None
+        let start = (u64::from(page_no) - 1).checked_mul(self.page_size as u64)?;
+        let end = start.checked_add(self.page_size as u64)?;
+        if end > self.len {
+            return None;
         }
-    }
-
-    fn varint(&self, buf: &[u8], pos: &mut usize) -> Option<u64> {
-        let mut value: u64 = 0;
-        for i in 0..9 {
-            let byte = *buf.get(*pos)?;
-            *pos += 1;
-            if i == 8 {
-                value = (value << 8) | u64::from(byte);
-                return Some(value);
-            }
-            value = (value << 7) | u64::from(byte & 0x7f);
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
+        let mut buf = vec![0u8; self.page_size];
+        let wal_offset = self
+            .wal
+            .as_ref()
+            .and_then(|w| w.pages.get(&page_no).copied());
+        if let Some(offset) = wal_offset {
+            let wal = self.wal.as_mut()?;
+            wal.file.seek(SeekFrom::Start(offset)).ok()?;
+            wal.file.read_exact(&mut buf).ok()?;
+            return Some(buf);
         }
-        None
+        self.file.seek(SeekFrom::Start(start)).ok()?;
+        self.file.read_exact(&mut buf).ok()?;
+        Some(buf)
     }
 
     /// Читает не больше `max_rows` строк (ранний выход из обхода b-tree).
-    fn read_table_limited(&self, root: u32, max_rows: usize) -> Result<Vec<Vec<Val>>, String> {
+    fn read_table_limited(&mut self, root: u32, max_rows: usize) -> Result<Vec<Vec<Val>>, String> {
         let mut rows = Vec::new();
         self.walk_table(root, &mut rows, 0, max_rows)?;
         Ok(rows)
     }
 
     fn walk_table(
-        &self,
+        &mut self,
         page_no: u32,
         rows: &mut Vec<Vec<Val>>,
         depth: usize,
@@ -166,7 +195,7 @@ impl SqliteReader {
                         *page.get(ptr_base + 2 * i).ok_or("ptr")?,
                         *page.get(ptr_base + 2 * i + 1).ok_or("ptr")?,
                     ]) as usize;
-                    if let Some(payload) = self.table_leaf_payload(page, off)
+                    if let Some(payload) = self.table_leaf_payload(&page, off)
                         && let Some(record) = self.parse_record(&payload)
                     {
                         rows.push(record);
@@ -208,15 +237,15 @@ impl SqliteReader {
     }
 
     /// Payload ячейки leaf-таблицы (с учётом overflow-страниц).
-    fn table_leaf_payload(&self, page: &[u8], cell_off: usize) -> Option<Vec<u8>> {
+    fn table_leaf_payload(&mut self, page: &[u8], cell_off: usize) -> Option<Vec<u8>> {
         let mut pos = cell_off;
         // Ограничение на размер записи: payload_len — varint из недоверенного файла.
         const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
-        let payload_len = self.varint(page, &mut pos)? as usize;
+        let payload_len = read_varint(page, &mut pos)? as usize;
         if payload_len > MAX_PAYLOAD_BYTES {
             return None;
         }
-        let _rowid = self.varint(page, &mut pos)?;
+        let _rowid = read_varint(page, &mut pos)?;
 
         let max_local = self.usable.saturating_sub(35);
         let local;
@@ -253,10 +282,10 @@ impl SqliteReader {
 
     fn parse_record(&self, payload: &[u8]) -> Option<Vec<Val>> {
         let mut pos = 0usize;
-        let header_len = self.varint(payload, &mut pos)? as usize;
+        let header_len = read_varint(payload, &mut pos)? as usize;
         let mut serials = Vec::new();
         while pos < header_len {
-            serials.push(self.varint(payload, &mut pos)?);
+            serials.push(read_varint(payload, &mut pos)?);
         }
         let mut data_pos = header_len;
         let mut out = Vec::with_capacity(serials.len());
@@ -313,6 +342,92 @@ impl SqliteReader {
     }
 }
 
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Разбирает заголовок и кадры `<db>-wal` без загрузки файла в память.
+///
+/// Формат WAL: 32-байтный заголовок (magic, размер страницы, salt-1/2), далее
+/// кадры `[24 байта заголовка][page_size байт страницы]`. Кадр с `db_size != 0`
+/// фиксирует транзакцию; незакоммиченный хвост игнорируется. Контрольные суммы
+/// не пересчитываются: файл всё равно недоверенный, а чтение страниц валидирует
+/// границы и типы b-tree.
+fn open_wal_index(db_path: &Path, page_size: usize) -> Option<WalIndex> {
+    let wal_path = sidecar(db_path, "-wal");
+    let mut file = fs::File::open(&wal_path).ok()?;
+    let wal_len = file.metadata().ok()?.len();
+    if wal_len < 32 {
+        return None;
+    }
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header).ok()?;
+    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    if magic != 0x377f_0682 && magic != 0x377f_0683 {
+        return None;
+    }
+    let wal_page_size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if wal_page_size != 0 && wal_page_size != page_size {
+        return None;
+    }
+    let salt1 = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let salt2 = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    let frame_size = 24u64.checked_add(page_size as u64)?;
+    const MAX_WAL_FRAMES: u64 = 1_000_000;
+    let mut offset = 32u64;
+    let mut pending: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut committed: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut db_pages = 0u32;
+    let mut frames = 0u64;
+    while offset.checked_add(frame_size)? <= wal_len && frames < MAX_WAL_FRAMES {
+        let mut fh = [0u8; 24];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut fh).ok()?;
+        let page_no = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
+        let db_size = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+        let fs1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
+        let fs2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
+        if fs1 != salt1 || fs2 != salt2 {
+            break;
+        }
+        if page_no > 0 {
+            pending.insert(page_no, offset + 24);
+        }
+        if db_size != 0 {
+            committed = pending.clone();
+            pending.clear();
+            db_pages = db_size;
+        }
+        offset += frame_size;
+        frames += 1;
+    }
+    Some(WalIndex {
+        file,
+        pages: committed,
+        db_pages,
+    })
+}
+
+/// Big-endian varint SQLite (1..9 байт).
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value: u64 = 0;
+    for i in 0..9 {
+        let byte = *buf.get(*pos)?;
+        *pos += 1;
+        if i == 8 {
+            value = (value << 8) | u64::from(byte);
+            return Some(value);
+        }
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.as_chunks::<2>().0 {
@@ -333,7 +448,7 @@ pub fn read_history_db(path: &Path) -> Result<Vec<HistoryEntry>, String> {
 /// Как [`read_history_db`], но читает не больше `max_rows` строк (с запасом на
 /// отфильтрованные служебные URL).
 pub fn read_history_db_limited(path: &Path, max_rows: usize) -> Result<Vec<HistoryEntry>, String> {
-    let reader = SqliteReader::open(path)?;
+    let mut reader = SqliteReader::open(path)?;
     // `sqlite_master` крошечная в нормальной базе; лимит защищает от повреждённого
     // файла с тысячами «таблиц».
     const MAX_MASTER_ROWS: usize = 10_000;
@@ -467,7 +582,7 @@ pub fn read_table_as_strings_limited(
     table: &str,
     max_rows: usize,
 ) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
-    let reader = SqliteReader::open(path)?;
+    let mut reader = SqliteReader::open(path)?;
     // `sqlite_master` крошечная в нормальной базе; лимит защищает от повреждённого
     // файла с тысячами «таблиц».
     const MAX_MASTER_ROWS: usize = 10_000;
@@ -498,53 +613,8 @@ pub fn read_table_as_strings_limited(
     Err(format!("таблица {table} не найдена"))
 }
 
-/// Ищет `sqlite3.exe`: сначала явный `GDESKTOP_SQLITE3`, затем `PATH`, затем пакеты
-/// WinGet. Нужен только для применения WAL к приватной копии базы.
-pub fn find_sqlite3() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("GDESKTOP_SQLITE3") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("sqlite3.exe");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("Microsoft/WinGet/Packages");
-        if let Ok(read) = fs::read_dir(&base) {
-            for entry in read.flatten() {
-                let direct = entry.path().join("sqlite3.exe");
-                if direct.exists() {
-                    return Some(direct);
-                }
-                if let Ok(inner) = fs::read_dir(entry.path()) {
-                    for sub in inner.flatten() {
-                        let candidate = sub.path().join("sqlite3.exe");
-                        if candidate.exists() {
-                            return Some(candidate);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-/// Копирует SQLite-базу вместе с `-wal`/`-shm` и (если есть `sqlite3`) применяет WAL,
-/// чтобы наш ридер увидел незакоммиченные записи.
+/// Копирует SQLite-базу вместе с `-wal`/`-shm`: ридер сам накладывает
+/// закоммиченные кадры WAL поверх основного файла, внешний `sqlite3.exe` не нужен.
 pub fn prepare_db_copy(src: &Path, dst: &Path) -> bool {
     if fs::copy(src, dst).is_err() {
         return false;
@@ -556,16 +626,6 @@ pub fn prepare_db_copy(src: &Path, dst: &Path) -> bool {
     }
     if shm.exists() {
         let _ = fs::copy(&shm, sidecar(dst, "-shm"));
-    }
-    if wal.exists()
-        && let Some(sqlite) = find_sqlite3()
-    {
-        let _ = std::process::Command::new(sqlite)
-            .arg(dst)
-            .arg("PRAGMA wal_checkpoint(TRUNCATE);")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
     true
 }
@@ -683,15 +743,9 @@ mod tests {
 
     #[test]
     fn varint_roundtrip() {
-        let reader = SqliteReader {
-            data: Vec::new(),
-            page_size: 4096,
-            usable: 4096,
-            encoding: 1,
-        };
         // 300 = 0x82 0x2C (две 7-бит группы, big-endian).
         let mut pos = 0;
-        assert_eq!(reader.varint(&[0x82, 0x2C], &mut pos), Some(300));
+        assert_eq!(read_varint(&[0x82, 0x2C], &mut pos), Some(300));
         assert_eq!(pos, 2);
     }
 
@@ -726,6 +780,51 @@ mod tests {
         }
         fs::write(&path, &bytes).unwrap();
         let _ = read_table_as_strings_limited(&path, "urls", 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_committed_frames_override_pages_without_external_sqlite3() {
+        let dir = std::env::temp_dir().join(format!("poiskovik_hist_wal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("History");
+        // Минимальный заголовок SQLite + одна страница 4096 байт.
+        let mut base = vec![0u8; 4096];
+        base[..16].copy_from_slice(b"SQLite format 3\0");
+        base[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        base[20] = 0;
+        base[56..60].copy_from_slice(&1u32.to_be_bytes());
+        fs::write(&db, &base).unwrap();
+
+        // WAL: заголовок + закоммиченный кадр (page 1, db_size=1) + незакоммиченный.
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&0x377f_0682u32.to_be_bytes());
+        wal.extend_from_slice(&3007000u32.to_be_bytes());
+        wal.extend_from_slice(&4096u32.to_be_bytes());
+        wal.extend_from_slice(&0u32.to_be_bytes());
+        wal.extend_from_slice(&7u32.to_be_bytes()); // salt-1
+        wal.extend_from_slice(&9u32.to_be_bytes()); // salt-2
+        wal.extend_from_slice(&0u32.to_be_bytes());
+        wal.extend_from_slice(&0u32.to_be_bytes());
+        let push_frame = |wal: &mut Vec<u8>, page_no: u32, db_size: u32, salt1: u32, byte: u8| {
+            wal.extend_from_slice(&page_no.to_be_bytes());
+            wal.extend_from_slice(&db_size.to_be_bytes());
+            wal.extend_from_slice(&salt1.to_be_bytes());
+            wal.extend_from_slice(&9u32.to_be_bytes());
+            wal.extend_from_slice(&0u32.to_be_bytes());
+            wal.extend_from_slice(&0u32.to_be_bytes());
+            wal.extend(std::iter::repeat_n(byte, 4096));
+        };
+        push_frame(&mut wal, 1, 1, 7, 0xAB);
+        // Не commit: должен остаться в pending и не попасть в читаемые страницы.
+        push_frame(&mut wal, 1, 0, 7, 0xCD);
+        fs::write(sidecar(&db, "-wal"), &wal).unwrap();
+
+        let mut reader = SqliteReader::open(&db).unwrap();
+        let page = reader.page(1).expect("страница из WAL");
+        assert_eq!(page[0], 0xAB, "используется последний закоммиченный кадр");
+        assert!(reader.page(2).is_none(), "страница за пределами db_size");
         let _ = fs::remove_dir_all(&dir);
     }
 

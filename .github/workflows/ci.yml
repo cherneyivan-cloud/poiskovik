@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: ""
+          - os: windows-latest
+            features: "--features gui"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy ${{ matrix.features }} --all-targets -- -D warnings
+      - run: cargo test ${{ matrix.features }}
+
+  perf-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --release --quiet --example perf_gate
+
+  ui-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release --features gui --bin poiskovik --bin poiskovik-cli
+      - run: python -m pip install windows-use
+      - run: python scripts/ui_test_winuse.py
+        env:
+          POISKOVIK_GUI_EXE: target/release/poiskovik.exe
+          GDESKTOP_CLI_EXE: target/release/poiskovik-cli.exe

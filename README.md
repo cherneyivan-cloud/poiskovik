@@ -279,7 +279,8 @@ tools/             gds-oracle.ps1 (снять эталон через COM Query 
 scripts/           gate.ps1, install.ps1, package.ps1, sign.ps1, vss_copy.ps1,
                    watch_smoke.ps1, watch_smoke.sh, linux_smoke.sh, snapshot_bench.sh
 docs/              oracle.md (эталон поведения), ranking.md, quality.md, browser-cache.md,
-                   isolation.md, architecture-review.md, architecture-review-2.md, ROADMAP.md
+                   isolation.md, architecture-review.md, architecture-review-2.md,
+                   architecture-review-3.md, architecture-review-4.md, ROADMAP.md
 ```
 
 ## Документация
@@ -290,6 +291,9 @@ docs/              oracle.md (эталон поведения), ranking.md, qual
 - [`docs/quality.md`](docs/quality.md) — тесты, gate, бенчмарк.
 - [`docs/architecture-review-2.md`](docs/architecture-review-2.md) — обзор архитектуры
   (находки P0/P1/P2 и план; P0 из него уже исправлены — см. ревизию 53).
+- [`docs/architecture-review-3.md`](docs/architecture-review-3.md) и
+  [`docs/architecture-review-4.md`](docs/architecture-review-4.md) — итоговые обзоры:
+  закрытые находки, разбиение монолитов, потоковый SQLite/WAL и CI-гейты.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — открытые вопросы и следующие шаги.
 - [`PLAN.md`](PLAN.md) — исходный поэтапный план и прогресс.
 
