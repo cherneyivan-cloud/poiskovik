@@ -121,10 +121,14 @@ pub fn index_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let base = local_app_base();
-    let new_dir = base.join("poiskovik");
-    let old_dir = base.join("gdesktop");
-    if !new_dir.exists() && old_dir.exists() {
-        let _ = std::fs::rename(&old_dir, &new_dir);
+    let new_base = base.join("poiskovik");
+    let new_index = new_base.join("index");
+    let old_index = base.join("gdesktop").join("index");
+    // Установщик 0.2.20 уже мог создать папку `poiskovik` (без index),
+    // поэтому проверяем именно наличие индекса, а не базовой папки.
+    if old_index.exists() && !new_index.exists() {
+        let _ = std::fs::create_dir_all(&new_base);
+        let _ = std::fs::rename(&old_index, &new_index);
     }
     default_index_dir()
 }
@@ -376,6 +380,9 @@ pub struct Settings {
     /// Расширенный синтаксис запроса: `И/ИЛИ/НЕ`, кавычки, операторы (GUI/веб).
     #[serde(default = "default_true")]
     pub advanced_query: bool,
+    /// Не давать системе уходить в спящий режим, пока идёт индексация (GUI).
+    #[serde(default = "default_true")]
+    pub prevent_sleep: bool,
 }
 
 fn default_true() -> bool {
@@ -389,6 +396,7 @@ impl Default for Settings {
             auto_index: true,
             dark_theme: false,
             advanced_query: true,
+            prevent_sleep: true,
         }
     }
 }
@@ -1797,6 +1805,7 @@ mod tests {
             auto_index: true,
             dark_theme: false,
             advanced_query: true,
+            prevent_sleep: true,
         };
         save_settings(&dir, &settings).unwrap();
         assert_eq!(load_settings(&dir), settings);

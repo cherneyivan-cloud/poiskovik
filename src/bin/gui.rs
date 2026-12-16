@@ -169,6 +169,12 @@ struct App {
     show_info: bool,
     /// Найденное при запуске обновление (фоновая проверка GitHub Releases).
     update: Option<UpdateInfo>,
+    /// Не давать системе уходить в сон, пока идёт индексация.
+    prevent_sleep: bool,
+    /// Активен ли сейчас запрос `SetThreadExecutionState`.
+    sleep_guard_active: bool,
+    /// Время последнего кадра update() — для обнаружения пробуждения после сна.
+    last_wall_tick: Option<std::time::SystemTime>,
     /// Фильтр категорий в палитре (Все / PDF / Таблицы / Документы / DWG).
     filter: Filter,
     /// Фильтр по имени каталога (подстрока пути без имени файла).
@@ -261,6 +267,9 @@ impl App {
             advanced_query: settings.advanced_query,
             show_info: false,
             update: None,
+            prevent_sleep: settings.prevent_sleep,
+            sleep_guard_active: false,
+            last_wall_tick: Some(std::time::SystemTime::now()),
             filter: Filter::All,
             dir_filter: String::new(),
             sort: SortMode::Relevance,
@@ -383,6 +392,7 @@ impl App {
         self.indexing = true;
         self.index_error = false;
         self.pause_requested = false;
+        self.sync_sleep_guard();
         let progress = std::sync::Arc::new(poiskovik::indexer::ScanProgress::default());
         self.progress = Some(std::sync::Arc::clone(&progress));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -486,6 +496,46 @@ impl App {
         let result: Vec<(String, usize)> = roots.into_iter().zip(counts).collect();
         self.counts_cache = Some(result.clone());
         result
+    }
+
+    /// Включает/снимает запрет сна, если он нужен для текущей индексации.
+    fn sync_sleep_guard(&mut self) {
+        let want = self.indexing && self.prevent_sleep;
+        if self.sleep_guard_active != want {
+            set_prevent_sleep(want);
+            self.sleep_guard_active = want;
+        }
+    }
+
+    /// Обнаруживает пробуждение после сна (большой разрыв во времени между
+    /// кадрами update) и возобновляет незавершённую индексацию, не дожидаясь
+    /// 10 минут простоя и не ставя её на паузу из-за первого ввода после сна.
+    fn check_wake_resume(&mut self, ctx: &egui::Context) {
+        let now = std::time::SystemTime::now();
+        let gap = self
+            .last_wall_tick
+            .and_then(|prev| now.duration_since(prev).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_wall_tick = Some(now);
+        if !is_wake_gap(gap) {
+            return;
+        }
+        self.idle_checked = None;
+        if self.indexing {
+            // После пробуждения не даём автопаузе остановить продолжение.
+            self.forced = true;
+            self.status = "Индексация продолжается после пробуждения…".to_string();
+        } else if let Some(roots) = self.pending_roots.take()
+            && !roots.is_empty()
+        {
+            self.forced = true;
+            self.idle_indexed = true;
+            self.pause_requested = false;
+            self.begin_index(roots);
+            self.status = "Индексация возобновлена после пробуждения…".to_string();
+        }
+        ctx.request_repaint();
     }
 
     /// Проверяет простой и при необходимости запускает автоиндексацию.
@@ -1242,6 +1292,7 @@ impl App {
                     self.progress = None;
                     self.cancel = None;
                     self.forced = false;
+                    self.sync_sleep_guard();
                     if self.pause_requested {
                         // Пауза из-за активности пользователя: задание остаётся в очереди.
                         self.pause_requested = false;
@@ -2668,6 +2719,7 @@ fn hit_actions(ui: &mut egui::Ui, path: &str, open_selected: &mut Option<String>
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_wake_resume(ctx);
         self.handle_hotkeys(ctx);
         if self.focus_query {
             // Активируем окно и поле поиска после запуска/показа из трея.
@@ -2856,6 +2908,20 @@ impl eframe::App for App {
                                 &mut self.auto_index,
                                 "Обновлять индекс при простое компьютера (≥ 10 минут)",
                             );
+                            let prevent_sleep = ui
+                                .checkbox(
+                                    &mut self.prevent_sleep,
+                                    "Не переходить в спящий режим до окончания индексации",
+                                )
+                                .on_hover_text(
+                                    "Система не уйдёт в сон, пока идёт индексация; экран может гаснуть",
+                                );
+                            if prevent_sleep.changed() {
+                                let mut settings = storage::load_settings(&index_dir);
+                                settings.prevent_sleep = self.prevent_sleep;
+                                let _ = storage::save_settings(&index_dir, &settings);
+                                self.sync_sleep_guard();
+                            }
                             let advanced = ui
                                 .checkbox(
                                     &mut self.advanced_query,
@@ -2929,6 +2995,7 @@ impl eframe::App for App {
                                         settings.roots = roots.clone();
                                         settings.auto_index = self.auto_index;
                                         settings.advanced_query = self.advanced_query;
+                                        settings.prevent_sleep = self.prevent_sleep;
                                         if let Err(e) =
                                             storage::save_settings(&index_dir, &settings)
                                         {
@@ -2954,6 +3021,7 @@ impl eframe::App for App {
                                         settings.roots = roots.clone();
                                         settings.auto_index = self.auto_index;
                                         settings.advanced_query = self.advanced_query;
+                                        settings.prevent_sleep = self.prevent_sleep;
                                         if let Err(e) =
                                             storage::save_settings(&index_dir, &settings)
                                         {
@@ -3134,6 +3202,31 @@ fn apply_acrylic_blur() -> bool {
 /// Простой машины: сколько секунд назад был последний ввод пользователя.
 ///
 /// Windows — `GetLastInputInfo`; на других ОС автообновление по простою не включается.
+/// Запрещает системе уходить в спящий режим, пока идёт индексация.
+/// `ES_SYSTEM_REQUIRED` без `ES_DISPLAY_REQUIRED`: экран может гаснуть.
+#[cfg(windows)]
+fn set_prevent_sleep(enable: bool) {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    // SAFETY: вызов только меняет флаг питания для текущего потока/процесса.
+    unsafe {
+        if enable {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        } else {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_prevent_sleep(_enable: bool) {}
+
+/// Разрыв между кадрами GUI, считающийся пробуждением после сна.
+fn is_wake_gap(gap_secs: u64) -> bool {
+    gap_secs >= 30
+}
+
 #[cfg(windows)]
 fn idle_seconds() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
@@ -3689,6 +3782,15 @@ mod tests {
             !should_auto_index(600, false, false),
             "нет папок для индексации"
         );
+    }
+
+    #[test]
+    fn wake_gap_detection_ignores_normal_frames() {
+        assert!(!is_wake_gap(0));
+        assert!(!is_wake_gap(1));
+        assert!(!is_wake_gap(29));
+        assert!(is_wake_gap(30));
+        assert!(is_wake_gap(3600), "сон на час — пробуждение");
     }
 
     #[test]
