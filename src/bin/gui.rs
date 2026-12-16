@@ -197,8 +197,6 @@ struct App {
     centered: bool,
     /// Было ли окно в фокусе на прошлом кадре (для скрытия при потере фокуса).
     was_focused: bool,
-    /// Текстура иконки приложения для шапки.
-    icon_texture: Option<egui::TextureHandle>,
     /// Эффект стекла (acrylic blur) уже применён к окну.
     glass_ready: bool,
     /// Поиск отложен (debounce при вводе).
@@ -288,7 +286,6 @@ impl App {
             scroll_to_selected: false,
             centered: false,
             was_focused: false,
-            icon_texture: None,
             glass_ready: false,
             pending_search: false,
             last_edit: None,
@@ -323,16 +320,8 @@ impl App {
             }
         });
         app.status = "Загрузка индекса…".to_string();
-        app.icon_texture = Some(cc.egui_ctx.load_texture(
-            "app-icon",
-            egui::ColorImage::from_rgba_unmultiplied(
-                [APP_ICON_SIZE as usize, APP_ICON_SIZE as usize],
-                APP_ICON_RGBA,
-            ),
-            egui::TextureOptions::LINEAR,
-        ));
-        // Первичная настройка: индекса нет и папки не заданы — индексируем диск системы
-        // и папку пользователя (как «индексировать этот компьютер» в GDS).
+        // Первичная настройка: индекса нет и папки не заданы — предлагаем все
+        // локальные диски и отдельно папку пользователя (см. default_index_roots).
         let settings = storage::load_settings(&storage::index_dir());
         let has_documents = storage::stats(&storage::index_dir())
             .ok()
@@ -784,17 +773,12 @@ impl App {
             ui.spacing_mut().item_spacing.x = 6.0;
             let brand = ui
                 .horizontal(|ui| {
-                    if let Some(tex) = &self.icon_texture {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                        ui.painter().image(
-                            tex.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                        ui.add_space(8.0);
-                    }
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                    // Векторная отрисовка вместо уменьшения 256px-текстуры:
+                    // на 30px и при любом DPI иконка остаётся чёткой, без мыла.
+                    draw_app_icon(ui.painter(), rect);
+                    ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new("Поисковик")
                             .size(19.0)
@@ -1975,6 +1959,91 @@ fn app_icon_data() -> egui::IconData {
 
 fn make_tray_icon() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
     tray_icon::Icon::from_rgba(APP_ICON_RGBA.to_vec(), APP_ICON_SIZE, APP_ICON_SIZE)
+}
+
+/// Чёткий векторный значок приложения для шапки (не зависит от DPI и не мылится
+/// при уменьшении растровой иконки): тёмно-синий скруглённый квадрат со светлым
+/// бирюзовым контуром, светлый лист документа и яркая бирюзово-голубая лупа.
+fn draw_app_icon(painter: &egui::Painter, rect: egui::Rect) {
+    use egui::{Color32, Pos2, Shape, Stroke};
+
+    let s = rect.width().min(rect.height());
+    let origin = rect.min;
+    let p = |x: f32, y: f32| -> Pos2 { origin + egui::vec2(x * s, y * s) };
+    let px = |v: f32| v * s;
+
+    // Тёмно-синий скруглённый квадрат с ярким светлым контуром.
+    let rounding = egui::Rounding::same(s * 0.22);
+    painter.rect_filled(rect, rounding, Color32::from_rgb(12, 43, 94));
+    painter.rect_stroke(
+        rect.shrink(px(0.015)),
+        egui::Rounding::same(s * 0.205),
+        Stroke::new(px(0.055).max(1.4), Color32::from_rgb(158, 236, 255)),
+    );
+
+    // Светлый лист документа со сгибом.
+    let sheet = vec![
+        p(0.23, 0.17),
+        p(0.45, 0.17),
+        p(0.61, 0.33),
+        p(0.61, 0.83),
+        p(0.23, 0.83),
+    ];
+    painter.add(Shape::convex_polygon(
+        sheet,
+        Color32::from_rgb(244, 251, 255),
+        Stroke::new(px(0.032).max(0.7), Color32::from_rgb(190, 228, 255)),
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![p(0.45, 0.17), p(0.61, 0.33), p(0.45, 0.33)],
+        Color32::from_rgb(190, 225, 255),
+        Stroke::new(px(0.028).max(0.6), Color32::from_rgb(226, 247, 255)),
+    ));
+
+    // Строки текста на листе.
+    let line_stroke = Stroke::new(px(0.058).max(1.1), Color32::from_rgb(104, 162, 224));
+    for (y, x1) in [(0.39, 0.43), (0.50, 0.40), (0.61, 0.43)] {
+        painter.line_segment([p(0.29, y), p(x1, y)], line_stroke);
+    }
+
+    // Ручка лупы: тёмная обводка + яркая бирюзово-голубая заливка.
+    let center = p(0.61, 0.55);
+    let radius = px(0.20);
+    let dir = std::f32::consts::FRAC_1_SQRT_2;
+    let start = center + egui::vec2(radius * dir * 0.72, radius * dir * 0.72);
+    let end = center + egui::vec2(px(0.295), px(0.295));
+    let outline = Color32::from_rgb(7, 36, 82);
+    let cyan = Color32::from_rgb(78, 223, 255);
+    let outline_w = px(0.15).max(2.8);
+    let handle_w = px(0.095).max(1.8);
+    painter.line_segment([start, end], Stroke::new(outline_w, outline));
+    painter.circle_filled(start, outline_w * 0.5, outline);
+    painter.circle_filled(end, outline_w * 0.5, outline);
+    painter.line_segment([start, end], Stroke::new(handle_w, cyan));
+    painter.circle_filled(start, handle_w * 0.5, cyan);
+    painter.circle_filled(end, handle_w * 0.5, cyan);
+
+    // Стекло и яркий ободок линзы.
+    painter.circle_filled(
+        center,
+        radius,
+        Color32::from_rgba_unmultiplied(136, 232, 255, 46),
+    );
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(px(0.105).max(2.0), Color32::from_rgb(72, 222, 255)),
+    );
+    // Светлый блик по верхней-левой дуге (читаемость лупы на тёмном фоне).
+    let mut arc = Vec::with_capacity(17);
+    for i in 0..=16 {
+        let angle = 3.49 + (i as f32 / 16.0) * 1.10; // ~200°..263°
+        arc.push(center + egui::vec2(angle.cos() * radius, angle.sin() * radius));
+    }
+    painter.add(Shape::line(
+        arc,
+        Stroke::new(px(0.04).max(0.7), Color32::from_rgb(235, 252, 255)),
+    ));
 }
 
 /// Подбирает системный шрифт с кириллицей (Windows/иначе — по возможности).
