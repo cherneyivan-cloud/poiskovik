@@ -235,44 +235,60 @@ fn crawl_thread_count(roots: &[PathBuf]) -> usize {
     cores.min(8)
 }
 
-/// Убирает корни, вложенные в другие корни (сравнение по компонентам пути).
+/// Корни сканирования без дубликатов и вложенных путей.
+///
+/// Нормализует регистр/разделители/хвостовые слэши (на Windows пути
+/// сравниваются без учёта регистра) и схлопывает вложенные корни: если
+/// сканируется `C:\`, то `C:\Users\me` повторно в обход не попадает.
 fn dedupe_nested_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        let inside = roots.iter().any(|other| {
-            other != root
-                && other.components().count() < root.components().count()
-                && path_starts_with(root, other)
-        });
-        if !inside {
-            out.push(root.clone());
+    use crate::storage;
+
+    let normalized: Vec<(PathBuf, String)> = roots
+        .iter()
+        .filter_map(|root| {
+            let norm = storage::normalize_root_path(&root.to_string_lossy());
+            if norm.is_empty() {
+                return None;
+            }
+            let key = if cfg!(windows) {
+                norm.to_lowercase()
+            } else {
+                norm.clone()
+            };
+            Some((PathBuf::from(norm), key))
+        })
+        .collect();
+    let keys: std::collections::HashSet<&str> =
+        normalized.iter().map(|(_, key)| key.as_str()).collect();
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(normalized.len());
+    for (path, key) in &normalized {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        let mut nested = false;
+        let bytes = key.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != sep as u8 {
+                continue;
+            }
+            // Родитель без хвостового разделителя: `c:\docs` для `c:\docs\file`.
+            if i > 0 && keys.contains(&key[..i]) {
+                nested = true;
+                break;
+            }
+            // Корень с разделителем (`c:\`, `/`) для любого вложенного пути.
+            if i + 1 < key.len() && keys.contains(&key[..=i]) {
+                nested = true;
+                break;
+            }
+        }
+        if !nested {
+            out.push(path.clone());
         }
     }
     out
-}
-
-/// Начинается ли `path` с компонентов `prefix` (границы каталогов учитываются).
-fn path_starts_with(path: &std::path::Path, prefix: &std::path::Path) -> bool {
-    let mut a = path.components();
-    for b in prefix.components() {
-        match a.next() {
-            Some(c) if component_eq(&c, &b) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-#[cfg(windows)]
-fn component_eq(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
-    a.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-}
-
-#[cfg(not(windows))]
-fn component_eq(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
-    a == b
 }
 
 #[cfg(test)]
@@ -295,6 +311,61 @@ mod tests {
         ];
         let kept = dedupe_nested_roots(&roots);
         assert_eq!(kept, vec![PathBuf::from("C:\\"), PathBuf::from("D:\\Docs")]);
+    }
+
+    #[test]
+    fn duplicate_and_nested_roots_are_scanned_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base =
+            std::env::temp_dir().join(format!("poiskovik_crawl_dedupe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("sub").join("b.txt"), "b").unwrap();
+        let sub = root.join("sub");
+        let r = root.to_string_lossy().into_owned();
+
+        let opts = CrawlOptions::default();
+        let (single, _, _) =
+            collect_files_controlled(std::slice::from_ref(&root), &opts, usize::MAX, None, None);
+        assert_eq!(single.len(), 2);
+
+        let mut roots: Vec<PathBuf> = vec![
+            sub.clone(),
+            root.clone(),
+            PathBuf::from(format!("{r}\\")),
+            PathBuf::from(&r),
+        ];
+        #[cfg(windows)]
+        {
+            roots.push(PathBuf::from(r.to_uppercase()));
+            roots.push(PathBuf::from(r.replace('\\', "/")));
+        }
+        let found = AtomicUsize::new(0);
+        let bump = || {
+            found.fetch_add(1, Ordering::Relaxed);
+        };
+        let (files, _, cancelled) =
+            collect_files_controlled(&roots, &opts, usize::MAX, Some(&bump), None);
+        assert!(!cancelled);
+        assert_eq!(
+            found.load(Ordering::Relaxed),
+            2,
+            "дубликаты и вложенные корни не должны обходиться повторно"
+        );
+        assert_eq!(
+            files, single,
+            "набор файлов должен совпасть с одиночным корнем"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|p| p.ends_with("b.txt") && p.starts_with(&sub) && !p.starts_with(&root)),
+            "вложенный корень не должен давать отдельные пути"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

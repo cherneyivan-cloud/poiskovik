@@ -55,6 +55,9 @@ pub(super) fn watcher_thread(
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
+    // Повторно добавленный путь не должен вешать второй watcher на тот же корень.
+    let roots = poiskovik::storage::dedupe_roots(&roots);
+
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = match notify::recommended_watcher(move |res| {
         let _ = ev_tx.send(res);

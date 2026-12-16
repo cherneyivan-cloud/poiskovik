@@ -261,7 +261,7 @@ impl App {
             show_settings,
             dark: settings.dark_theme,
             focus_query: true,
-            settings_text: settings.roots.join("\n"),
+            settings_text: storage::dedupe_roots(&settings.roots).join("\n"),
             edit_roots: false,
             indexing: false,
             progress: None,
@@ -1237,7 +1237,7 @@ impl App {
         let roots = if settings.roots.is_empty() {
             "не заданы".to_string()
         } else {
-            settings.roots.join("; ")
+            storage::dedupe_roots(&settings.roots).join("; ")
         };
         // Прогресс индексации показывается отдельно (полоса и нижняя строка), поэтому
         // в статусе его нет: иначе те же числа дублировались с расхождением во времени.
@@ -1459,7 +1459,7 @@ impl App {
     /// Открывает панель настроек с текущими папками.
     fn open_settings(&mut self) {
         let settings = storage::load_settings(&storage::index_dir());
-        self.settings_text = settings.roots.join("\n");
+        self.settings_text = storage::dedupe_roots(&settings.roots).join("\n");
         self.show_settings = true;
     }
 
@@ -1635,17 +1635,18 @@ fn highlighted_job(text: &str, query: &str) -> egui::text::LayoutJob {
     job
 }
 
-/// Разбирает текст настроек в список папок (одна в строке, `#` — комментарий).
+/// Разбирает текст настроек в список папок (одна в строке, `#` — комментарий):
+/// нормализует пути и убирает точные дубликаты; вложенные папки остаются
+/// отдельными строками, а обход схлопывает их сам.
 fn parse_roots(text: &str) -> Vec<String> {
-    text.lines()
-        .map(|line| {
-            line.trim()
-                .trim_end_matches(['\\', '/'])
-                .trim_matches('"')
-                .to_string()
-        })
+    let roots: Vec<String> = text
+        .lines()
+        .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect()
+        .map(storage::normalize_root_path)
+        .filter(|line| !line.is_empty())
+        .collect();
+    storage::dedupe_roots(&roots)
 }
 
 /// Короткое имя файла для строки статуса (полный путь не влезает).
@@ -2965,14 +2966,22 @@ impl eframe::App for App {
                                         .set_title("Папка для индексирования")
                                         .pick_folder()
                                 {
-                                    let path = folder.display().to_string();
-                                    let already =
-                                        roots.iter().any(|r| r.eq_ignore_ascii_case(&path));
+                                    let path = storage::normalize_root_path(
+                                        &folder.display().to_string(),
+                                    );
+                                    let already = path.is_empty()
+                                        || roots
+                                            .iter()
+                                            .any(|r| storage::root_covers(r, &path));
                                     if !already {
                                         if !self.settings_text.trim().is_empty() {
                                             self.settings_text.push('\n');
                                         }
                                         self.settings_text.push_str(&path);
+                                    } else {
+                                        self.status =
+                                            "Папка уже добавлена или входит в уже добавленную"
+                                                .to_string();
                                     }
                                 }
                                 if ui.button("Изменить список").clicked() {
@@ -3574,7 +3583,24 @@ mod tests {
     fn roots_are_parsed_from_text() {
         let text = " C:\\work\\ \n\n# комментарий\n\"D:\\Docs\"\nC:/src";
         let roots = parse_roots(text);
-        assert_eq!(roots, vec!["C:\\work", "D:\\Docs", "C:/src"]);
+        let expected = if cfg!(windows) {
+            vec!["C:\\work", "D:\\Docs", "C:\\src"]
+        } else {
+            vec!["C:\\work", "D:\\Docs", "C:/src"]
+        };
+        assert_eq!(roots, expected);
+    }
+
+    #[test]
+    fn roots_parsing_keeps_drive_root_and_dedupes_existing_paths() {
+        let text = "C:\\\nC:\\work\nc:/WORK/\nC:\\work\\\\\nD:\\\nD:";
+        let roots = parse_roots(text);
+        let expected = if cfg!(windows) {
+            vec!["C:\\", "C:\\work", "D:\\"]
+        } else {
+            vec!["C:\\", "C:\\work", "c:\\WORK", "C:\\work\\", "D:\\", "D:"]
+        };
+        assert_eq!(roots, expected);
     }
 
     #[test]
@@ -3695,6 +3721,50 @@ mod tests {
         let msg2 = index_folders(&index, &roots, &progress2, &cancel).expect("вторая индексация");
         assert!(msg2.contains("Индекс: 2 документов"), "{msg2}");
         assert_eq!(progress2.reused(), 2, "неизменённые файлы переиспользованы");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_index_does_not_index_duplicate_roots_twice() {
+        let base = std::env::temp_dir().join(format!(
+            "poiskovik_gui_stream_dup_roots_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let corpus = base.join("corpus");
+        let sub = corpus.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(corpus.join("a.txt"), "первый файл").unwrap();
+        std::fs::write(sub.join("b.txt"), "второй файл").unwrap();
+        let index = base.join("index");
+        let r = corpus.to_string_lossy().into_owned();
+        let nested = sub.to_string_lossy().into_owned();
+        let mut roots = vec![nested, r.clone(), r.clone(), format!("{r}\\\\")];
+        #[cfg(windows)]
+        roots.push(r.replace('\\', "/"));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let progress = poiskovik::indexer::ScanProgress::default();
+        let summary = poiskovik::indexer::streaming::index_folders_streaming(
+            &index, &roots, &progress, &cancel,
+        )
+        .expect("индексация с дубликатами корней");
+        assert_eq!(summary.files_found, 2, "файлы не должны считаться дважды");
+        assert_eq!(summary.documents, 2, "в индексе не должно быть дубликатов");
+        assert_eq!(
+            summary.appended, 2,
+            "повторный путь не должен попадать в индекс"
+        );
+        assert_eq!(storage::load_docs_meta(&index).len(), 2);
+
+        // Повторный запуск с теми же дублирующимися корнями переиспользует файлы.
+        let progress2 = poiskovik::indexer::ScanProgress::default();
+        let summary2 = poiskovik::indexer::streaming::index_folders_streaming(
+            &index, &roots, &progress2, &cancel,
+        )
+        .expect("повторная индексация");
+        assert_eq!(summary2.files_found, 2);
+        assert_eq!(summary2.reused, 2);
+        assert_eq!(summary2.documents, 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 

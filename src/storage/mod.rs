@@ -431,9 +431,9 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> io::Result<()> {
 pub fn indexing_roots(dir: &Path) -> Vec<String> {
     let settings = load_settings(dir);
     if !settings.roots.is_empty() {
-        return settings.roots;
+        return dedupe_roots(&settings.roots);
     }
-    load_roots(dir)
+    dedupe_roots(&load_roots(dir))
 }
 
 /// Корни локальных дисков (фиксированных и съёмных) без сетевых и CD-приводов.
@@ -471,6 +471,102 @@ fn local_drive_roots() -> Vec<String> {
         }
     }
     roots
+}
+
+/// Нормализует корень сканирования: убирает пробелы/кавычки и лишние хвостовые
+/// разделители, заменяет `/` на `\` в Windows, а `C:` и `C:\` приводит к `C:\`.
+pub fn normalize_root_path(path: &str) -> String {
+    let mut s = path.trim().trim_matches('"').trim().to_string();
+    if s.is_empty() || s.contains("://") {
+        return s;
+    }
+    #[cfg(windows)]
+    {
+        let replaced = s.replace('/', "\\");
+        let unc = replaced.starts_with("\\\\");
+        let mut collapsed = String::with_capacity(replaced.len());
+        let mut prev_sep = false;
+        for (idx, ch) in replaced.chars().enumerate() {
+            if ch == '\\' {
+                if prev_sep && !(unc && idx < 2) {
+                    continue;
+                }
+                prev_sep = true;
+            } else {
+                prev_sep = false;
+            }
+            collapsed.push(ch);
+        }
+        s = collapsed;
+        while s.len() > 1 && s.ends_with('\\') && !(s.len() == 3 && s.as_bytes()[1] == b':') {
+            s.pop();
+        }
+        let b = s.as_bytes();
+        if s.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            s.push('\\');
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+    }
+    s
+}
+
+/// Ключ сравнения корней: нормализованный путь в нижнем регистре в Windows.
+pub fn root_key(path: &str) -> String {
+    let norm = normalize_root_path(path);
+    if cfg!(windows) {
+        norm.to_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// Убирает пустые и точные дубликаты корней (с учётом регистра, `/` и `\`,
+/// хвостовых разделителей и `C:`/`C:\`), сохраняя порядок первого вхождения.
+/// Вложенные корни не схлопываются: это делает обход (`crawl`).
+pub fn dedupe_roots(roots: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let norm = normalize_root_path(root);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = if cfg!(windows) {
+            norm.to_lowercase()
+        } else {
+            norm.clone()
+        };
+        if seen.insert(key) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// `parent` совпадает с `child` или является его родительским каталогом.
+pub fn root_covers(parent: &str, child: &str) -> bool {
+    let p = root_key(parent);
+    let c = root_key(child);
+    if p.is_empty() || c.is_empty() {
+        return false;
+    }
+    if p == c {
+        return true;
+    }
+    if !c.starts_with(&p) {
+        return false;
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    if p.ends_with(sep) {
+        c.len() > p.len()
+    } else {
+        c[p.len()..].starts_with(sep)
+    }
 }
 
 /// Корни по умолчанию для первой настройки: все локальные диски (без сетевых
@@ -515,16 +611,7 @@ pub fn default_index_roots() -> Vec<String> {
     {
         roots.push(home.display().to_string());
     }
-    let mut seen = std::collections::HashSet::new();
-    roots.retain(|root| {
-        let key = if cfg!(windows) {
-            root.to_lowercase()
-        } else {
-            root.clone()
-        };
-        seen.insert(key)
-    });
-    roots
+    dedupe_roots(&roots)
 }
 
 /// Документы внешних источников (веб/почта), а не файлового скана.
@@ -1506,6 +1593,44 @@ mod tests {
         assert_eq!(settings.roots, vec!["C:\\a".to_string()]);
         assert!(settings.auto_index);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roots_normalize_dedupe_and_cover_paths() {
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_root_path(" c:/WORK/ "), "c:\\WORK");
+            assert_eq!(normalize_root_path("C:"), "C:\\");
+            assert_eq!(normalize_root_path("C:\\"), "C:\\");
+            assert_eq!(
+                normalize_root_path("\\\\server\\share\\"),
+                "\\\\server\\share"
+            );
+            let roots = vec![
+                "C:\\".to_string(),
+                "c:/".to_string(),
+                "C:\\Users\\me".to_string(),
+                "C:\\Work\\".to_string(),
+                "c:\\work".to_string(),
+            ];
+            let deduped = dedupe_roots(&roots);
+            assert_eq!(deduped, vec!["C:\\", "C:\\Users\\me", "C:\\Work"]);
+            assert!(root_covers("C:\\", "C:\\Users\\me"));
+            assert!(root_covers("C:\\Work", "c:/work/sub"));
+            assert!(root_covers("C:\\Work", "C:\\Work"), "точное совпадение");
+            assert!(!root_covers("C:\\Work", "C:\\Workshop"));
+            assert!(!root_covers("C:\\Work", "D:\\Work"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_root_path("/data/docs/"), "/data/docs");
+            assert_eq!(normalize_root_path("/"), "/");
+            let deduped = dedupe_roots(&["/data/docs".into(), "/data/docs/".into()]);
+            assert_eq!(deduped, vec!["/data/docs"]);
+            assert!(root_covers("/data", "/data/docs"));
+            assert!(root_covers("/", "/data"));
+            assert!(!root_covers("/data", "/database"));
+        }
     }
 
     #[test]

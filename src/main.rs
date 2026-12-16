@@ -242,11 +242,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Index { paths, full } => {
             // Без аргументов — корни из настроек (или legacy roots.json), а если их нет
             // совсем — диск системы и папка пользователя (как первичная настройка GDS).
-            let mut paths = if paths.is_empty() {
+            let paths = if paths.is_empty() {
                 storage::indexing_roots(&dir)
             } else {
                 paths
             };
+            let mut paths = storage::dedupe_roots(&paths);
             if paths.is_empty() {
                 paths = storage::default_index_roots();
                 if !paths.is_empty() {
@@ -270,11 +271,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             // Прежние корни: если набор изменился, файлы старых корней из индекса уйдут
             // (внешние источники `://` сохраняются) — предупреждаем, чтобы это не
             // выглядело потерей (P2-9).
-            let old_roots = storage::indexing_roots(&dir);
+            let old_roots = storage::dedupe_roots(&storage::indexing_roots(&dir));
             let same_roots = old_roots.len() == paths.len()
                 && old_roots
                     .iter()
-                    .all(|r| paths.iter().any(|p| p.eq_ignore_ascii_case(r)));
+                    .zip(&paths)
+                    .all(|(a, b)| storage::root_key(a) == storage::root_key(b));
             if !old_roots.is_empty() && !same_roots {
                 println!(
                     "ВНИМАНИЕ: индекс будет заменён корнями {}; файлы прежних корней ({}) из индекса уйдут, импортированные веб/почта останутся.",
@@ -901,23 +903,20 @@ fn run_settings(
     dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let settings = storage::load_settings(dir);
+    let existing = storage::dedupe_roots(&settings.roots);
     if !show && paths.is_empty() {
         // без аргументов — показываем
         println!("Папки для индексирования:");
-        if settings.roots.is_empty() {
+        if existing.is_empty() {
             println!("  (не заданы; выполните poiskovik-cli settings C:\\путь)");
         }
-        for root in &settings.roots {
+        for root in &existing {
             println!("  {root}");
         }
         return Ok(());
     }
     if !show {
-        let cleaned: Vec<String> = paths
-            .iter()
-            .map(|p| p.trim().trim_end_matches(['\\', '/']).to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
+        let cleaned: Vec<String> = storage::dedupe_roots(paths);
         storage::save_settings(
             dir,
             &storage::Settings {
@@ -933,10 +932,10 @@ fn run_settings(
         return Ok(());
     }
     println!("Папки для индексирования:");
-    if settings.roots.is_empty() {
+    if existing.is_empty() {
         println!("  (не заданы; выполните poiskovik-cli settings C:\\путь)");
     }
-    for root in &settings.roots {
+    for root in &existing {
         println!("  {root}");
     }
     Ok(())
@@ -1234,6 +1233,8 @@ fn run_watch(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use notify::Watcher;
 
+    let normalized = storage::dedupe_roots(paths);
+    let paths = normalized.as_slice();
     if paths.is_empty() {
         println!("poiskovik-cli watch: укажите каталоги для слежения.");
         return Ok(());

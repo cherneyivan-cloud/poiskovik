@@ -106,6 +106,11 @@ pub fn index_folders_streaming(
         .map_err(|e| format!("не удалось заблокировать индекс: {e}"))?
         .ok_or("индекс занят другим процессом (index/watch)")?;
 
+    // Повторно предложенные/неканонически записанные корни не должны
+    // сканироваться и индексироваться дважды.
+    let normalized_roots = storage::dedupe_roots(roots);
+    let roots = normalized_roots.as_slice();
+
     // Метаданные прошлых проходов: миграция из старого манифеста Tantivy
     // (index.bin + манифест → docs_meta.bin) при первом запуске.
     let mut meta = storage::load_docs_meta(dir);
