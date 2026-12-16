@@ -225,6 +225,18 @@ struct App {
     menu_quit: Option<tray_icon::menu::MenuId>,
 }
 
+/// Начать перемещение окна при перетаскивании шапки или фона.
+///
+/// Используем штатный `ViewportCommand::StartDrag` (winit `Window::drag_window`):
+/// winit сам ставит флаг `dragging`, шлёт `WM_NCLBUTTONDOWN/HTCAPTION` и по
+/// `WM_EXITSIZEMOVE` возвращает `WM_LBUTTONUP` в egui. Прямой `SendMessageW`
+/// из кадра egui «съедал» отпускание кнопки, и после первого перетаскивания
+/// egui продолжал считать кнопку мыши зажатой — следующие перетаскивания
+/// и клики переставали работать.
+fn begin_window_drag(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+}
+
 impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
@@ -768,10 +780,21 @@ impl App {
                     })
                     .outer_margin(egui::Margin::same(16.0))
                     .inner_margin(egui::Margin::same(16.0));
+                // Кнопка «✕», «Настройки» и остальные элементы шапки рисуются
+                // поверх фона и обрабатывают клики сами; на пустом месте шапки
+                // срабатывает drag фона, и окно можно тянуть за всю шапку.
+                let window_bg = ui.interact(
+                    ui.available_rect_before_wrap(),
+                    ui.id().with("window_bg_drag"),
+                    egui::Sense::click_and_drag(),
+                );
                 frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.palette_content(ctx, ui);
                 });
+                if window_bg.drag_started() {
+                    begin_window_drag(ctx);
+                }
             });
     }
 
@@ -804,15 +827,7 @@ impl App {
             // не должен уходить в нативный цикл перемещения (он «съедал» мышь,
             // и следующие клики попадали мимо кнопок).
             if brand.drag_started() {
-                #[cfg(windows)]
-                {
-                    let _ = ctx;
-                    blocking_hook::start_drag();
-                }
-                #[cfg(not(windows))]
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
+                begin_window_drag(ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if menu_text(ui, "✕")
@@ -1898,14 +1913,11 @@ mod blocking_hook {
     use std::sync::{Mutex, OnceLock};
 
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
-    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, HTCAPTION, KBDLLHOOKSTRUCT,
-        MSG, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_NCLBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, KBDLLHOOKSTRUCT, MSG, SW_HIDE,
+        SW_SHOW, SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     use poiskovik::hotkeys::{Detector, Key};
@@ -1987,20 +1999,6 @@ mod blocking_hook {
     /// Забирает флаг необходимости сфокусировать поле поиска после показа окна.
     pub fn take_focus_request() -> bool {
         FOCUS_PENDING.swap(false, Ordering::SeqCst)
-    }
-
-    /// Нативный перетаскиватель окна: WM_NCLBUTTONDOWN/HTCAPTION.
-    pub fn start_drag() {
-        // SAFETY: FindWindowW только читает строку.
-        let hwnd = unsafe { find_window() };
-        if hwnd.is_null() {
-            return;
-        }
-        // SAFETY: стандартный приём перемещения окна без рамки.
-        unsafe {
-            ReleaseCapture();
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-        }
     }
 
     /// Показать и поднять на передний план уже открытое окно при повторном

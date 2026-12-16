@@ -194,6 +194,31 @@ def main() -> int:
             desktop.bring_window_to_top(window.handle)
             time.sleep(0.8)
             box = window.bounding_box
+            # Перетаскивание окна за свободную часть шапки (без рамки ОС),
+            # причём повторное — после первого отпускания кнопки мыши.
+            desktop.move((box.left + 400, box.top + 47))
+            time.sleep(0.2)
+            desktop.drag((box.left + 480, box.top + 85))
+            time.sleep(0.6)
+            moved_window = find_window(desktop, "Поисковик", timeout=5) or window
+            moved_box = moved_window.bounding_box
+            check(
+                "окно перетаскивается за шапку",
+                (moved_box.left, moved_box.top) != (box.left, box.top),
+                f"{box.left},{box.top} -> {moved_box.left},{moved_box.top}",
+            )
+            desktop.move((moved_box.left + 60, moved_box.top + 47))
+            time.sleep(0.2)
+            desktop.drag((moved_box.left + 140, moved_box.top + 85))
+            time.sleep(0.6)
+            moved_window = find_window(desktop, "Поисковик", timeout=5) or moved_window
+            again_box = moved_window.bounding_box
+            check(
+                "повторное перетаскивание за название работает",
+                (again_box.left, again_box.top) != (moved_box.left, moved_box.top),
+                f"{moved_box.left},{moved_box.top} -> {again_box.left},{again_box.top}",
+            )
+            box = again_box
             # Поле поиска — в карточке ниже шапки (окно 900x600).
             field = (box.left + box.width // 2, box.top + 95)
             set_query(desktop, field, "abc")
