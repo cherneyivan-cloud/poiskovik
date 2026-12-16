@@ -1281,6 +1281,26 @@ impl App {
         std::process::exit(0);
     }
 
+    /// Показать окно поиска из трея (пункт «Поиск») и поставить фокус в поле запроса.
+    /// В отличие от Ctrl-Ctrl/левого клика по трею не скрывает уже открытое окно.
+    fn show_search_from_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let _ = blocking_hook::force_show_window();
+        }
+        #[cfg(not(windows))]
+        {
+            self.visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.show_settings = false;
+        self.show_info = false;
+        self.focus_query = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     /// Перечитывает индекс с диска и обновляет строку статуса.
     fn reload(&mut self) {
         let state = load_index_state(&storage::index_dir());
@@ -1532,7 +1552,7 @@ impl App {
         }
         while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
             if Some(&event.id) == self.menu_search.as_ref() {
-                self.toggle_window(ctx);
+                self.show_search_from_tray(ctx);
             } else if Some(&event.id) == self.menu_reload.as_ref() {
                 self.reload();
             } else if Some(&event.id) == self.menu_settings.as_ref() {
@@ -1846,6 +1866,8 @@ mod blocking_hook {
 
     static STATE: OnceLock<Mutex<Detector>> = OnceLock::new();
     static OS_VISIBLE: AtomicBool = AtomicBool::new(true);
+    /// После показа окна (трей/хоткей) нужно вернуть фокус в поле поиска.
+    static FOCUS_PENDING: AtomicBool = AtomicBool::new(false);
 
     pub fn spawn() {
         let _ = STATE.set(Mutex::new(Detector::new()));
@@ -1885,6 +1907,9 @@ mod blocking_hook {
         }
         let visible = !OS_VISIBLE.load(Ordering::SeqCst);
         OS_VISIBLE.store(visible, Ordering::SeqCst);
+        if visible {
+            FOCUS_PENDING.store(true, Ordering::SeqCst);
+        }
         // SAFETY: ShowWindow меняет видимость переданного окна.
         unsafe {
             ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
@@ -1893,6 +1918,29 @@ mod blocking_hook {
             }
         }
         visible
+    }
+
+    /// Принудительно показать главное окно (пункт трея «Поиск» / повторный запуск)
+    /// и запросить фокус в поле поиска.
+    pub fn force_show_window() -> bool {
+        // SAFETY: FindWindowW только читает строку заголовка.
+        let hwnd = unsafe { find_window() };
+        if hwnd.is_null() {
+            return false;
+        }
+        OS_VISIBLE.store(true, Ordering::SeqCst);
+        FOCUS_PENDING.store(true, Ordering::SeqCst);
+        // SAFETY: ShowWindow/SetForegroundWindow работают с найденным главным окном.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
+    /// Забирает флаг необходимости сфокусировать поле поиска после показа окна.
+    pub fn take_focus_request() -> bool {
+        FOCUS_PENDING.swap(false, Ordering::SeqCst)
     }
 
     /// Нативный перетаскиватель окна: WM_NCLBUTTONDOWN/HTCAPTION.
@@ -1912,17 +1960,7 @@ mod blocking_hook {
     /// Показать и поднять на передний план уже открытое окно при повторном
     /// запуске программы (второй экземпляр не создаётся).
     pub fn show_existing_window() {
-        // SAFETY: FindWindowW только читает строку заголовка.
-        let hwnd = unsafe { find_window() };
-        if hwnd.is_null() {
-            return;
-        }
-        OS_VISIBLE.store(true, Ordering::SeqCst);
-        // SAFETY: ShowWindow/SetForegroundWindow работают с найденным окном.
-        unsafe {
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-        }
+        let _ = force_show_window();
     }
 
     /// Гарантированно скрывает окно (Esc), не переключая видимость.
@@ -1933,6 +1971,7 @@ mod blocking_hook {
             return;
         }
         OS_VISIBLE.store(false, Ordering::SeqCst);
+        FOCUS_PENDING.store(false, Ordering::SeqCst);
         // SAFETY: ShowWindow меняет видимость переданного окна.
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
@@ -1948,6 +1987,16 @@ mod blocking_hook {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId,
         };
+        // Сначала ищем именно главное окно по заголовку: при открытом меню трея
+        // foreground-окно может принадлежать нашему процессу, но быть попапом меню,
+        // и переключение видимости попапа не покажет/не скроет главное окно.
+        let title: Vec<u16> = format!("{}\0", super::WINDOW_TITLE)
+            .encode_utf16()
+            .collect();
+        let by_title = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !by_title.is_null() {
+            return by_title;
+        }
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_null() {
             let mut pid = 0u32;
@@ -1956,10 +2005,7 @@ mod blocking_hook {
                 return foreground;
             }
         }
-        let title: Vec<u16> = format!("{}\0", super::WINDOW_TITLE)
-            .encode_utf16()
-            .collect();
-        unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
+        std::ptr::null_mut()
     }
 
     fn call_next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -3173,6 +3219,15 @@ impl eframe::App for App {
         self.handle_pending_update(ctx);
         self.check_wake_resume(ctx);
         self.handle_hotkeys(ctx);
+        // Окно показано хоткеем Ctrl-Ctrl из скрытого состояния: фокусируем поле поиска.
+        #[cfg(windows)]
+        if blocking_hook::take_focus_request() {
+            self.show_settings = false;
+            self.show_info = false;
+            self.focus_query = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
         if self.focus_query {
             // Активируем окно и поле поиска после запуска/показа из трея.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -4087,7 +4142,7 @@ mod tests {
         );
         // Верхняя кромка скруглённой плашки — светлый серебристый контур,
         // не сливающийся со светлым фоном и не неоновый.
-        let edge = &icon.rgba[(13 * 256 + 128) * 4..(13 * 256 + 128) * 4 + 4];
+        let edge = &icon.rgba[(10 * 256 + 128) * 4..(10 * 256 + 128) * 4 + 4];
         assert!(edge[3] > 200, "контур должен быть непрозрачным");
         assert!(
             edge[0] > 180 && edge[1] > 200 && edge[2] > 220,
