@@ -781,28 +781,31 @@ impl App {
     fn palette_content(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         // Шапка: иконка приложения, название и меню справа.
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let brand = ui
                 .horizontal(|ui| {
                     if let Some(tex) = &self.icon_texture {
                         let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
                         ui.painter().image(
                             tex.id(),
                             rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                     }
                     ui.label(
                         egui::RichText::new("Поисковик")
-                            .size(18.0)
+                            .size(19.0)
                             .strong()
-                            .color(c_text()),
+                            .color(c_title()),
                     );
                 })
                 .response
                 .interact(egui::Sense::click_and_drag());
+            // Отступ от названия до соседних элементов управления (в т.ч. в компактной шапке).
+            ui.add_space(8.0);
             // Окно можно двигать, потянув за иконку/название в шапке.
             // Тянем окно только при настоящем перетаскивании: клик по названию
             // не должен уходить в нативный цикл перемещения (он «съедал» мышь,
@@ -1976,6 +1979,23 @@ fn make_tray_icon() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
 
 /// Подбирает системный шрифт с кириллицей (Windows/иначе — по возможности).
 /// Цвета светлой темы (по макету).
+/// Цвет заголовка «Поисковик» в шапке: глубокий графит на светлой панели,
+/// почти белый на тёмной панели/тёмной теме (высокий контраст).
+const C_TITLE_ON_LIGHT: egui::Color32 = egui::Color32::from_rgb(15, 23, 42);
+const C_TITLE_ON_DARK: egui::Color32 = egui::Color32::from_rgb(248, 250, 252);
+
+fn title_color_for(dark: bool) -> egui::Color32 {
+    if dark {
+        C_TITLE_ON_DARK
+    } else {
+        C_TITLE_ON_LIGHT
+    }
+}
+
+fn c_title() -> egui::Color32 {
+    title_color_for(is_dark())
+}
+
 const C_BG: egui::Color32 = egui::Color32::from_rgb(248, 250, 252);
 const C_WINDOW: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
 const C_BORDER: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
@@ -3655,6 +3675,92 @@ mod tests {
         assert!(
             !acquire_named_mutex(&name),
             "второй запуск должен видеть занятый мьютекс и завершаться"
+        );
+    }
+
+    #[test]
+    fn app_title_colors_have_high_contrast_on_light_and_dark_panels() {
+        fn channel(v: u8) -> f32 {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.039_28 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(c: egui::Color32) -> f32 {
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        let light_title = title_color_for(false);
+        assert_eq!(light_title, egui::Color32::from_rgb(15, 23, 42), "#0F172A");
+        assert!(
+            contrast(light_title, C_BG) >= 10.0,
+            "контраст на светлом фоне: {}",
+            contrast(light_title, C_BG)
+        );
+        assert!(
+            contrast(light_title, C_WINDOW) >= 10.0,
+            "контраст на белой карточке: {}",
+            contrast(light_title, C_WINDOW)
+        );
+        let dark_title = title_color_for(true);
+        assert_eq!(
+            dark_title,
+            egui::Color32::from_rgb(248, 250, 252),
+            "#F8FAFC"
+        );
+        assert!(
+            contrast(dark_title, egui::Color32::from_rgb(15, 23, 42)) >= 10.0,
+            "контраст на тёмной панели: {}",
+            contrast(dark_title, egui::Color32::from_rgb(15, 23, 42))
+        );
+        assert!(
+            contrast(dark_title, egui::Color32::from_rgb(30, 41, 59)) >= 10.0,
+            "контраст на тёмной карточке: {}",
+            contrast(dark_title, egui::Color32::from_rgb(30, 41, 59))
+        );
+    }
+
+    #[test]
+    fn app_icon_has_bright_cyan_lens_and_light_document_on_dark_outline() {
+        let icon = app_icon_data();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert_eq!(icon.rgba[3], 0, "прозрачное поле вокруг скруглённой иконки");
+        let mut opaque = 0usize;
+        let mut bright_cyan = 0usize;
+        let mut light = 0usize;
+        for px in icon.rgba.as_chunks::<4>().0 {
+            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+            if a > 180 {
+                opaque += 1;
+                if g > 170 && b > 190 && r < 190 {
+                    bright_cyan += 1;
+                }
+                if r > 200 && g > 215 && b > 225 {
+                    light += 1;
+                }
+            }
+        }
+        assert!(opaque > 20_000, "иконка должна быть плотной: {opaque}");
+        assert!(
+            bright_cyan > 3_000,
+            "нужна яркая бирюзово-голубая лупа/контур: {bright_cyan}"
+        );
+        assert!(
+            light > 1_500,
+            "нужен светлый лист документа/контур: {light}"
+        );
+        // Верхняя кромка скруглённого квадрата — яркий светлый контур, не сливающийся с тёмным фоном.
+        let edge = &icon.rgba[(13 * 256 + 128) * 4..(13 * 256 + 128) * 4 + 4];
+        assert!(edge[3] > 200, "контур должен быть непрозрачным");
+        assert!(
+            edge[1] > 200 && edge[2] > 230,
+            "верхний контур должен быть светлым бирюзово-голубым: {edge:?}"
         );
     }
 
