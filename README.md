@@ -317,8 +317,10 @@ uv pip install --python .venv-winuse\Scripts\python.exe windows-use
 mt + clippy -D warnings + тесты), scripts/perf_gate.ps1 (синтетический перфоманс-гейт), scripts/ui_test_winuse.py (UI-тест Windows-Use).
 Релизы: <https://github.com/cherneyivan-cloud/poiskovik/releases/latest>.
 
-Безопасность и приватность: см. [`SECURITY.md`](SECURITY.md) — всё работает локально,
-сетевых запросов нет.
+Безопасность и приватность: см. [`SECURITY.md`](SECURITY.md) — всё работает локально;
+единственный сетевой запрос — проверка обновлений на GitHub (отключается
+`GDESKTOP_NO_UPDATE_CHECK=1`). При наличии новой версии кнопка в шапке или настройках
+скачивает архив релиза, заменяет `poiskovik.exe` и перезапускает программу.
 
 ## GUI, трей и быстрый вызов
 

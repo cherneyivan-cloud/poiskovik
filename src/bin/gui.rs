@@ -59,6 +59,8 @@ enum Job {
     IndexUpdated(String),
     /// При запуске найдено более новое обновление на GitHub.
     UpdateAvailable(UpdateInfo),
+    /// Фоновое скачивание и подготовка обновления завершены.
+    UpdateDownloaded(Result<std::path::PathBuf, String>),
 }
 
 /// Результат фоновой загрузки индекса.
@@ -169,6 +171,12 @@ struct App {
     show_info: bool,
     /// Найденное при запуске обновление (фоновая проверка GitHub Releases).
     update: Option<UpdateInfo>,
+    /// Идёт фоновое скачивание обновления.
+    update_downloading: bool,
+    /// Скачанное обновление, готовое к установке после остановки индексации.
+    pending_update: Option<std::path::PathBuf>,
+    /// Когда обновление готово к установке (ограничение ожидания индексации).
+    pending_update_since: Option<std::time::Instant>,
     /// Не давать системе уходить в сон, пока идёт индексация.
     prevent_sleep: bool,
     /// Активен ли сейчас запрос `SetThreadExecutionState`.
@@ -267,6 +275,9 @@ impl App {
             advanced_query: settings.advanced_query,
             show_info: false,
             update: None,
+            update_downloading: false,
+            pending_update: None,
+            pending_update_since: None,
             prevent_sleep: settings.prevent_sleep,
             sleep_guard_active: false,
             last_wall_tick: Some(std::time::SystemTime::now()),
@@ -496,6 +507,57 @@ impl App {
         let result: Vec<(String, usize)> = roots.into_iter().zip(counts).collect();
         self.counts_cache = Some(result.clone());
         result
+    }
+
+    /// Запускает скачивание и установку доступного обновления.
+    fn start_update(&mut self, ctx: &egui::Context) {
+        if self.update_downloading || self.pending_update.is_some() {
+            return;
+        }
+        let Some(upd) = self.update.clone() else {
+            return;
+        };
+        if upd.asset_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            // В релизе нет ссылки на архив — открываем страницу релиза.
+            self.status = format!("Открыта страница релиза {} в браузере", upd.version);
+            open_url(&upd.url);
+            return;
+        }
+        self.update_downloading = true;
+        self.status = format!("Скачивание обновления {}…", upd.version);
+        let tx = self.job_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        ctx.request_repaint();
+        std::thread::spawn(move || {
+            let result = poiskovik::update::download_update(&upd);
+            let _ = tx.send(Job::UpdateDownloaded(result));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    /// Устанавливает подготовленное обновление и перезапускает программу.
+    fn handle_pending_update(&mut self, ctx: &egui::Context) {
+        let Some(new_exe) = self.pending_update.clone() else {
+            return;
+        };
+        let waited = self
+            .pending_update_since
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+        if self.indexing && !waited {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+        self.pending_update = None;
+        self.pending_update_since = None;
+        match poiskovik::update::install_update_and_restart(&new_exe) {
+            Ok(()) => {
+                self.status = "Обновление установлено — перезапуск…".to_string();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                self.status = format!("Не удалось установить обновление: {e}");
+            }
+        }
     }
 
     /// Включает/снимает запрет сна, если он нужен для текущей индексации.
@@ -781,11 +843,16 @@ impl App {
                 }
                 ui.add_space(6.0);
                 if let Some(upd) = self.update.clone() {
-                    if menu_text(ui, &format!("Обновление {}", upd.version))
-                        .on_hover_text(format!("Скачать с GitHub: {}", upd.url))
+                    let label = if self.update_downloading {
+                        format!("Загрузка обновления {}…", upd.version)
+                    } else {
+                        format!("Обновление {}", upd.version)
+                    };
+                    if menu_text(ui, &label)
+                        .on_hover_text("Скачать и установить обновление (программа перезапустится)")
                         .clicked()
                     {
-                        open_url(&upd.url);
+                        self.start_update(ctx);
                     }
                     ui.add_space(6.0);
                 }
@@ -1333,6 +1400,29 @@ impl App {
                         self.status =
                             format!("Доступно обновление {version} — скачать можно из шапки");
                     }
+                }
+                Job::UpdateDownloaded(result) => {
+                    self.update_downloading = false;
+                    match result {
+                        Ok(exe) => {
+                            self.pending_update = Some(exe);
+                            self.pending_update_since = Some(std::time::Instant::now());
+                            if self.indexing {
+                                if let Some(cancel) = &self.cancel {
+                                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                self.pause_requested = false;
+                                self.forced = true;
+                                self.status = "Завершаем индексацию перед обновлением…".to_string();
+                            } else {
+                                self.status = "Обновление загружено — перезапуск…".to_string();
+                            }
+                        }
+                        Err(e) => {
+                            self.status = format!("Ошибка обновления: {e}");
+                        }
+                    }
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2719,6 +2809,7 @@ fn hit_actions(ui: &mut egui::Ui, path: &str, open_selected: &mut Option<String>
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_pending_update(ctx);
         self.check_wake_resume(ctx);
         self.handle_hotkeys(ctx);
         if self.focus_query {
@@ -3059,13 +3150,31 @@ impl eframe::App for App {
                                     .color(c_muted())
                                     .size(11.0),
                             );
-                            if let Some(upd) = self.update.clone()
-                                && ui
-                                    .button(format!("Скачать обновление {}", upd.version))
+                            if let Some(upd) = self.update.clone() {
+                                let label = if self.update_downloading {
+                                    format!("Загрузка обновления {}…", upd.version)
+                                } else {
+                                    format!("Скачать обновление {}", upd.version)
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading,
+                                        egui::Button::new(label),
+                                    )
+                                    .on_hover_text(
+                                        "Скачать и установить обновление (программа перезапустится)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_update(ctx);
+                                }
+                                if ui
+                                    .small_button("Страница релиза")
                                     .on_hover_text(&upd.url)
                                     .clicked()
-                            {
-                                open_url(&upd.url);
+                                {
+                                    open_url(&upd.url);
+                                }
                             }
                         });
                 });

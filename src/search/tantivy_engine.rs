@@ -30,6 +30,9 @@ use crate::search::query::parse as parse_query;
 use crate::search::{SearchHit, SearchOptions};
 
 const TOKENIZER: &str = "poiskovik";
+/// Имя токенизатора в индексах, созданных версиями 0.2.18–0.2.19.
+/// Регистрируем его как алиас, чтобы существующий индекс открывался для записи.
+const LEGACY_TOKENIZER: &str = "gdesktop";
 const SCHEMA_VERSION: u32 = 1;
 const MANIFEST_FILE: &str = "tantivy_manifest.bin";
 const MANIFEST_JSON: &str = "tantivy_manifest.json";
@@ -108,10 +111,14 @@ struct Fields {
 }
 
 fn build_schema() -> (Schema, Fields) {
+    build_schema_with_tokenizer(TOKENIZER)
+}
+
+fn build_schema_with_tokenizer(tokenizer: &str) -> (Schema, Fields) {
     let text = TextOptions::default()
         .set_indexing_options(
             TextFieldIndexing::default()
-                .set_tokenizer(TOKENIZER)
+                .set_tokenizer(tokenizer)
                 .set_index_option(IndexRecordOption::WithFreqsAndPositions),
         )
         .set_stored();
@@ -806,6 +813,7 @@ fn advanced_highlight(expr: &AdvExpr) -> crate::search::query::ParsedQuery {
 
 fn register_tokenizer(index: &Index) {
     index.tokenizers().register(TOKENIZER, GdTokenizer);
+    index.tokenizers().register(LEGACY_TOKENIZER, GdTokenizer);
 }
 
 fn load_manifest(dir: &Path) -> Option<Manifest> {
@@ -1370,6 +1378,42 @@ mod tests {
         writer.commit().unwrap();
         let engine = TantivyEngine::open(&dir).expect("индекс открыт");
         assert_eq!(engine.len(), 0, "удалённый документ исчез из индекса");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_writer_opens_index_with_legacy_gdesktop_tokenizer() {
+        let dir = std::env::temp_dir().join("poiskovik_tantivy_legacy_tokenizer");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = index_path(&dir);
+        std::fs::create_dir_all(&path).unwrap();
+        // Индекс создан версией 0.2.18–0.2.19: в схеме токенизатор `gdesktop`.
+        let (schema, _) = build_schema_with_tokenizer(LEGACY_TOKENIZER);
+        Index::create_in_dir(&path, schema).unwrap();
+
+        let doc = Document {
+            id: 0,
+            path: "C:\\docs\\legacy.txt".into(),
+            file_name: "legacy.txt".into(),
+            category: Category::Text,
+            size: 7,
+            mtime_ms: 5,
+            title: None,
+            content: "обновление индекса".into(),
+            email: None,
+        };
+        let hash = document_hash(&doc);
+        let mut writer = StreamWriter::open_or_create(&dir)
+            .expect("существующий индекс со старым токенизатором должен открываться");
+        writer.upsert(&[(doc.clone(), hash)]).unwrap();
+        writer.commit().unwrap();
+
+        let engine = TantivyEngine::open(&dir).expect("открытие движка");
+        assert_eq!(engine.len(), 1);
+        assert_eq!(
+            engine.search("обновление", &SearchOptions::default()).len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
