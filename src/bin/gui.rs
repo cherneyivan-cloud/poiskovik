@@ -1814,6 +1814,22 @@ mod blocking_hook {
         }
     }
 
+    /// Показать и поднять на передний план уже открытое окно при повторном
+    /// запуске программы (второй экземпляр не создаётся).
+    pub fn show_existing_window() {
+        // SAFETY: FindWindowW только читает строку заголовка.
+        let hwnd = unsafe { find_window() };
+        if hwnd.is_null() {
+            return;
+        }
+        OS_VISIBLE.store(true, Ordering::SeqCst);
+        // SAFETY: ShowWindow/SetForegroundWindow работают с найденным окном.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+
     /// Гарантированно скрывает окно (Esc), не переключая видимость.
     pub fn hide_os_window() {
         // SAFETY: FindWindowW только читает строку.
@@ -2660,13 +2676,13 @@ fn is_our_server(port: u16) -> bool {
     response.contains("poiskovik-ok")
 }
 
-/// Убеждается, что наш локальный сервер запущен, и возвращает его порт.
-fn ensure_server() -> Option<u16> {
-    // 1) Уже запущен наш сервер (на любом из портов диапазона)? Проверяем
-    // порты параллельно: раньше занятый «чужой» порт с медленным ответом
-    // задерживал поиск на сотни миллисекунд, хотя наш сервер мог висеть на следующем.
+/// Ищет уже запущенный наш локальный сервер на любом из портов диапазона.
+fn find_existing_server() -> Option<u16> {
+    // Проверяем порты параллельно: раньше занятый «чужой» порт с медленным
+    // ответом задерживал поиск на сотни миллисекунд, хотя наш сервер мог
+    // висеть на следующем.
     let ports: Vec<u16> = (WEB_PORT..WEB_PORT + WEB_PORT_RANGE).collect();
-    let found = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let handles: Vec<_> = ports
             .iter()
             .map(|&port| scope.spawn(move || is_our_server(port).then_some(port)))
@@ -2675,11 +2691,34 @@ fn ensure_server() -> Option<u16> {
             .into_iter()
             .filter_map(|h| h.join().ok().flatten())
             .min()
-    });
-    if let Some(port) = found {
+    })
+}
+
+/// Убеждается, что наш локальный сервер запущен, и возвращает его порт.
+///
+/// Для GUI сервер поднимается в фоновом потоке этого же процесса: отдельная
+/// копия `poiskovik.exe --serve` больше не остаётся работать после закрытия окна.
+fn ensure_server() -> Option<u16> {
+    if let Some(port) = find_existing_server() {
         return Some(port);
     }
-    // 2) Запускаем свой на свободном порту — тот же poiskovik.exe в режиме сервера.
+    let token = std::env::var("GDESKTOP_SERVE_TOKEN").ok();
+    let dir = storage::index_dir();
+    match poiskovik::web::start_in_background(WEB_PORT, WEB_PORT_RANGE, token, &dir) {
+        Ok(port) => Some(port),
+        Err(e) => {
+            eprintln!("serve: {e}");
+            None
+        }
+    }
+}
+
+/// Запускает сервер отдельным процессом (`--serve`). Нужен только для режима
+/// `--open-browser`, когда GUI-процесса нет и текущий процесс сразу завершается.
+fn ensure_server_detached() -> Option<u16> {
+    if let Some(port) = find_existing_server() {
+        return Some(port);
+    }
     let port = web_port();
     let exe = std::env::current_exe().ok()?;
     let index_dir = storage::index_dir();
@@ -3396,6 +3435,28 @@ fn should_auto_index(idle_secs: u64, already_indexed: bool, have_roots: bool) ->
     have_roots && !already_indexed && idle_secs >= idle_threshold_secs()
 }
 
+/// Проверяет и занимает именованный мьютекс единственного экземпляра.
+///
+/// Возвращает `true`, если мьютекс создан этим вызовом; `false`, если такой
+/// мьютекс уже существует (другой экземпляр уже запущен) или создать его не удалось.
+#[cfg(windows)]
+fn acquire_named_mutex(name: &[u16]) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    // SAFETY: SetLastError сбрасывает код перед вызовом; CreateMutexW только
+    // читает строку имени, дескриптор намеренно не закрываем — он должен жить
+    // до завершения процесса.
+    unsafe {
+        SetLastError(0);
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
 /// Не даёт запустить второй экземпляр: два трея и два хука мешают друг другу
 /// (хоткей срабатывает в обоих процессах).
 ///
@@ -3403,8 +3464,6 @@ fn should_auto_index(idle_secs: u64, already_indexed: bool, have_roots: bool) ->
 #[cfg(windows)]
 fn ensure_single_instance() -> bool {
     use std::hash::{Hash, Hasher};
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
 
     // Имя привязано к каталогу индекса: разные профили (и тестовые запуски с
     // GDESKTOP_INDEX_DIR) не мешают друг другу, а второй экземпляр на тот же
@@ -3417,11 +3476,7 @@ fn ensure_single_instance() -> bool {
     let name: Vec<u16> = format!("Local\\poiskovik-gui-singleton-{:016x}\0", hasher.finish())
         .encode_utf16()
         .collect();
-    // SAFETY: CreateMutexW только читает строку имени; дескриптор намеренно не закрываем —
-    // он должен жить до завершения процесса.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
-    // SAFETY: GetLastError не имеет предусловий и не может нарушить инварианты.
-    !handle.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+    acquire_named_mutex(&name)
 }
 
 /// Разбирает простой аргумент `--query <текст>` (для запуска с готовым запросом).
@@ -3504,7 +3559,7 @@ fn main() -> eframe::Result<()> {
     // Тест/быстрый запуск: открыть страницу результатов и выйти (без окна GUI).
     if let Some(pos) = std::env::args().position(|a| a == "--open-browser") {
         let query = std::env::args().nth(pos + 1).unwrap_or_default();
-        match ensure_server() {
+        match ensure_server_detached() {
             Some(port) => {
                 let url = format!(
                     "http://127.0.0.1:{port}/?q={}",
@@ -3530,7 +3585,8 @@ fn main() -> eframe::Result<()> {
     }
     #[cfg(windows)]
     if !ensure_single_instance() {
-        eprintln!("Поисковик уже запущен (иконка в трее рядом с часами)");
+        eprintln!("Поисковик уже запущен (окно уже открыто)");
+        blocking_hook::show_existing_window();
         std::process::exit(0);
     }
     let query = initial_query();
@@ -3578,6 +3634,29 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
     use poiskovik::core::Document;
+
+    #[cfg(windows)]
+    #[test]
+    fn second_launch_is_rejected_by_singleton_mutex() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name: Vec<u16> = format!(
+            "Local\\poiskovik-test-singleton-{}-{unique}\0",
+            std::process::id()
+        )
+        .encode_utf16()
+        .collect();
+        assert!(
+            acquire_named_mutex(&name),
+            "первый экземпляр занимает мьютекс"
+        );
+        assert!(
+            !acquire_named_mutex(&name),
+            "второй запуск должен видеть занятый мьютекс и завершаться"
+        );
+    }
 
     #[test]
     fn roots_are_parsed_from_text() {

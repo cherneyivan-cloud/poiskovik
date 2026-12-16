@@ -7,7 +7,7 @@
 param(
     [string]$Thumbprint,
     [switch]$SelfSigned,
-    [string]$Msi = "dist\poiskovik-0.2.24.msi",
+    [string]$Msi = "dist\poiskovik-0.2.25.msi",
     [string[]]$Exe = @("target\release\poiskovik.exe"),
     [switch]$NoTimestamp
 )

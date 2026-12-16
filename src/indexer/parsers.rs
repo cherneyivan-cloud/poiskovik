@@ -664,17 +664,41 @@ impl Drop for ParserWorker {
 
 /// Пул воркеров тяжёлых парсеров: не больше N одновременно, лишние ждут свободный.
 struct ParserPool {
-    idle: Vec<ParserWorker>,
+    /// Свободные воркеры и время их последнего использования.
+    idle: Vec<(ParserWorker, std::time::Instant)>,
     total: usize,
     limit: usize,
 }
 
+/// Простаивающий воркер (`poiskovik.exe --extract-worker`) завершается через
+/// этот интервал, чтобы после индексации не оставались лишние копии процесса.
+const PARSER_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const PARSER_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 static PARSER_POOL: std::sync::OnceLock<(std::sync::Mutex<ParserPool>, std::sync::Condvar)> =
     std::sync::OnceLock::new();
+static PARSER_REAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Делит свободных воркеров на оставшихся и простаивающих дольше `ttl`.
+fn split_idle_workers(
+    idle: Vec<(ParserWorker, std::time::Instant)>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> (Vec<(ParserWorker, std::time::Instant)>, Vec<ParserWorker>) {
+    let mut keep = Vec::with_capacity(idle.len());
+    let mut expired = Vec::new();
+    for (worker, since) in idle {
+        if now.duration_since(since) >= ttl {
+            expired.push(worker);
+        } else {
+            keep.push((worker, since));
+        }
+    }
+    (keep, expired)
+}
 
 fn parser_pool() -> &'static (std::sync::Mutex<ParserPool>, std::sync::Condvar) {
-    PARSER_POOL.get_or_init(|| {
-        // Pool lives for process lifetime; limit 2..=6 workers.
+    let pool = PARSER_POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -687,7 +711,30 @@ fn parser_pool() -> &'static (std::sync::Mutex<ParserPool>, std::sync::Condvar) 
             }),
             std::sync::Condvar::new(),
         )
-    })
+    });
+    PARSER_REAPER.get_or_init(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(PARSER_REAP_INTERVAL);
+                let Some((lock, _)) = PARSER_POOL.get() else {
+                    break;
+                };
+                // Завершаем простаивающие воркеры вне блокировки пула: их Drop
+                // делает kill + wait дочернего процесса.
+                let expired: Vec<ParserWorker> = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = std::time::Instant::now();
+                    let (keep, expired) =
+                        split_idle_workers(std::mem::take(&mut guard.idle), now, PARSER_IDLE_TTL);
+                    guard.idle = keep;
+                    guard.total = guard.total.saturating_sub(expired.len());
+                    expired
+                };
+                drop(expired);
+            }
+        });
+    });
+    pool
 }
 
 /// Занятый воркер из пула; здоровый возвращается в пул, сбойный — убивается.
@@ -701,7 +748,7 @@ impl PooledParser {
         let (lock, cv) = parser_pool();
         let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(worker) = pool.idle.pop() {
+            if let Some((worker, _)) = pool.idle.pop() {
                 return Some(Self {
                     worker: Some(worker),
                     healthy: true,
@@ -738,7 +785,7 @@ impl Drop for PooledParser {
         let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
         match keep {
             Some(worker) => {
-                pool.idle.push(worker);
+                pool.idle.push((worker, std::time::Instant::now()));
                 cv.notify_one();
             }
             None => {
@@ -3002,5 +3049,56 @@ mod tests {
         fs::write(&bad, &full[..full.len() / 2]).unwrap();
         let _ = extract(&bad, Kind::Pdf);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pool_tests {
+    use super::*;
+
+    fn fake_worker() -> (ParserWorker, u32) {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("fake worker process");
+        let pid = child.id();
+        let stdin = child.stdin.take().expect("stdin");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        (ParserWorker { child, stdin, rx }, pid)
+    }
+
+    #[test]
+    fn expired_idle_worker_is_killed() {
+        let (worker, pid) = fake_worker();
+        let now = std::time::Instant::now();
+        let old = now - PARSER_IDLE_TTL - std::time::Duration::from_secs(1);
+        let (keep, expired) = split_idle_workers(vec![(worker, old)], now, PARSER_IDLE_TTL);
+        assert!(keep.is_empty());
+        assert_eq!(expired.len(), 1);
+        drop(expired);
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains(&pid.to_string()),
+            "простаивающий воркер должен быть завершён: {text}"
+        );
+    }
+
+    #[test]
+    fn fresh_idle_worker_is_kept() {
+        let (worker, _pid) = fake_worker();
+        let now = std::time::Instant::now();
+        let (keep, expired) = split_idle_workers(vec![(worker, now)], now, PARSER_IDLE_TTL);
+        assert_eq!(keep.len(), 1);
+        assert!(expired.is_empty());
+        // Оставшийся воркер завершается при Drop (kill + wait).
+        drop(keep);
     }
 }

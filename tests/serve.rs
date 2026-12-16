@@ -169,6 +169,34 @@ fn serve_returns_xml_results() {
 }
 
 #[test]
+fn background_server_serves_from_current_process() {
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "poiskovik_serve_bg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let index_s = dir.to_string_lossy().into_owned();
+    let out = Command::new(bin())
+        .args(["--index-dir", &index_s, "index", "tests/corpus"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let port = poiskovik::web::start_in_background(free_port(), 20, None, &dir)
+        .expect("фоновый сервер в текущем процессе");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("соединение с сервером");
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    s.read_to_string(&mut response).unwrap();
+    assert!(response.contains("poiskovik-ok"), "ответ: {response}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn serve_rejects_foreign_host_and_checks_token() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "poiskovik_serve_token_{}_{}",

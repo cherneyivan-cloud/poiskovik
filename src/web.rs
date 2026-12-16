@@ -33,7 +33,57 @@ pub fn serve(
     if token.is_some() {
         println!("Токен включён: добавьте параметр s=<токен> к запросу.");
     }
+    serve_forever(listener, token, dir, initial, generation);
+    Ok(())
+}
 
+/// Запускает HTTP-сервер в фоновом потоке текущего процесса на первом свободном
+/// порту из диапазона `start_port..start_port+port_range`. Возвращает порт.
+///
+/// Нужен GUI: веб-результаты обслуживаются внутри `poiskovik.exe`, без запуска
+/// второй копии процесса `--serve`, которая жила бы после закрытия окна.
+pub fn start_in_background(
+    start_port: u16,
+    port_range: u16,
+    token: Option<String>,
+    dir: &std::path::Path,
+) -> Result<u16, String> {
+    let Some(initial) = load_serve_index(dir) else {
+        return Err(format!("индекс не найден ({})", dir.display()));
+    };
+    let generation = storage::generation(dir).unwrap_or(0);
+    let mut chosen: Option<(TcpListener, u16)> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for port in start_port..start_port.saturating_add(port_range.max(1)) {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                chosen = Some((listener, port));
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let Some((listener, port)) = chosen else {
+        return Err(match last_err {
+            Some(e) => format!("не удалось занять порт: {e}"),
+            None => "нет свободных портов".to_string(),
+        });
+    };
+    let dir_owned = dir.to_path_buf();
+    std::thread::spawn(move || {
+        serve_forever(listener, token.as_deref(), &dir_owned, initial, generation);
+    });
+    Ok(port)
+}
+
+/// Цикл обслуживания HTTP-соединений (блокирующий).
+fn serve_forever(
+    listener: TcpListener,
+    token: Option<&str>,
+    dir: &std::path::Path,
+    initial: Engine,
+    generation: i64,
+) {
     // Индекс перечитывается, когда меняется поколение `index.bin` (переиндексация).
     // Состояние — неизменяемые снимки в `ArcSwap`: поиск идёт без общей блокировки,
     // параллельные HTTP-запросы не ждут друг друга.
@@ -73,7 +123,6 @@ pub fn serve(
             active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
-    Ok(())
 }
 
 #[derive(Clone)]
