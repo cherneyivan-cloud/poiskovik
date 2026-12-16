@@ -197,6 +197,72 @@ fn background_server_serves_from_current_process() {
 }
 
 #[test]
+fn web_and_desktop_report_real_total_beyond_limit() {
+    // 120 совпадений: HTML-страница отдаёт только 100 карточек, но счётчик
+    // должен показывать реальные 120 (как и окно GUI), а не размер выборки.
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "poiskovik_serve_total_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let corpus = dir.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    for i in 0..120 {
+        std::fs::write(
+            corpus.join(format!("file_{i:03}.txt")),
+            format!("needlecommon unique marker {i}"),
+        )
+        .unwrap();
+    }
+    let index = dir.join("index");
+    let corpus_s = corpus.to_string_lossy().into_owned();
+    let index_s = index.to_string_lossy().into_owned();
+    let out = Command::new(bin())
+        .args(["--index-dir", &index_s, "index", &corpus_s])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let port =
+        poiskovik::web::start_in_background(free_port(), 20, None, &index).expect("фоновый сервер");
+    let request = |target: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(
+            format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        response
+    };
+    let html = request("/?q=needlecommon");
+    assert!(
+        html.contains("const TOTAL=120;"),
+        "HTML должен передавать точный total в JS"
+    );
+    assert!(
+        html.contains("Найдено 120 файлов"),
+        "серверный статус должен показывать 120 файлов"
+    );
+    assert!(
+        html.contains("(показано 10)"),
+        "при этом показывается только первая страница"
+    );
+    let xml = request("/search?q=needlecommon&format=xml&num=10");
+    assert!(
+        xml.contains("<results count=\"120\">"),
+        "XML count должен быть точным total: {}",
+        &xml[..xml.len().min(300)]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn serve_rejects_foreign_host_and_checks_token() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "poiskovik_serve_token_{}_{}",

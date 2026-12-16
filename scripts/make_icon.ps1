@@ -1,10 +1,10 @@
 # Generates assets/icon.png, icon64.png, icon_rgba.bin and poiskovik.ico
 # from the reference artwork assets/icon-source.jpg (the approved app icon).
 #
-# The reference is a 1024x1024 dark-navy image with a glowing rounded square
-# centered at x=220..804 (584x584, the square itself is 254..770, radius 120).
-# We crop that area and mask outside the rounded square to transparency so the
-# icon looks crisp and compact in Explorer, the taskbar and the tray.
+# The reference is a 1024x1024 slate-gray image with a calm navy rounded square
+# centered at x=203..820, y=199..821 (soft white document, steel-blue magnifier).
+# We crop that area with a small margin and mask outside the rounded square to
+# transparency so the icon looks crisp in Explorer, the taskbar and the tray.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make_icon.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -46,9 +46,9 @@ if ($src.Width -ne 1024 -or $src.Height -ne 1024) {
     $src.Dispose()
     throw "Expected 1024x1024 icon-source.jpg"
 }
-$cropX = 220
-$cropY = 220
-$cropSize = 584
+$cropX = 176
+$cropY = 176
+$cropSize = 672
 $srcRect = New-Object System.Drawing.Rectangle($cropX, $cropY, $cropSize, $cropSize)
 $srcCrop = $src.Clone($srcRect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $src.Dispose()
@@ -60,11 +60,12 @@ $g.PixelOffsetMode = 'HighQuality'
 $g.CompositingQuality = 'HighQuality'
 $g.Clear([System.Drawing.Color]::Transparent)
 
-# Outer border of the rounded square in source coordinates: 254..770 (516px), r=120.
-$maskX = 254 - $cropX
-$maskY = 254 - $cropY
-$maskSize = 516
-$mask = New-RoundRectPath $maskX $maskY $maskSize $maskSize 120
+# Outer border of the rounded square in source coordinates: x=203..820, y=199..821.
+$maskX = 203 - $cropX
+$maskY = 199 - $cropY
+$maskW = 617
+$maskH = 622
+$mask = New-RoundRectPath $maskX $maskY $maskW $maskH 145
 $brush = New-Object System.Drawing.TextureBrush($srcCrop)
 $g.FillPath($brush, $mask)
 $brush.Dispose()

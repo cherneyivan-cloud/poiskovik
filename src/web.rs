@@ -479,6 +479,7 @@ select{border:1px solid #d7dee9;background:#fff;border-radius:8px;padding:6px 9p
     out.push_str(
         r#"<script>
 const TOKEN_Q=__TOKEN_Q__;
+const TOTAL=__TOTAL__;
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const hits=$$('#hitlist .hit');
 const state={tab:'all',types:new Set(),date:'all',loc:'all',sort:'relevance',page:1,per:10};
@@ -502,9 +503,11 @@ function apply(){
   page.forEach((h,i)=>h.classList.toggle('selected',i===0));
   const nofilter=$('#nofilter');if(nofilter)nofilter.hidden=!(hits.length>0&&filtered.length===0);
   const tabs=$$('#tabs .tab[data-tab]');
-  for(const tab of tabs){const id=tab.dataset.tab;const n=hits.filter(h=>(id==='all')||(EXT[id]||[]).includes(ext(h))).length;tab.querySelector('.cnt').textContent=`(${n})`;tab.classList.toggle('active',id===state.tab)}
-  $('#status').textContent=`Найдено ${filtered.length} файлов${filtered.length?` (показано ${page.length})`:''}`;
-  $('#shown').textContent=`Показано ${page.length} из ${filtered.length} результатов`;
+  const truncated=TOTAL>hits.length;
+  for(const tab of tabs){const id=tab.dataset.tab;const n=id==='all'?TOTAL:hits.filter(h=>(EXT[id]||[]).includes(ext(h))).length;const cnt=tab.querySelector('.cnt');cnt.textContent=(id==='all'||!truncated)?`(${n})`:'';tab.classList.toggle('active',id===state.tab)}
+  const localFiltered=state.tab!=='all'||state.types.size>0||state.date!=='all'||state.loc!=='all';
+  $('#status').textContent=localFiltered?`Найдено ${TOTAL} файлов (по фильтрам: ${filtered.length}${filtered.length?`, показано ${page.length}`:''})`:`Найдено ${TOTAL} файлов${TOTAL?` (показано ${page.length})`:''}`;
+  $('#shown').textContent=`Показано ${page.length} из ${TOTAL} результатов`;
   const pager=$('#pager');pager.innerHTML='';
   const add=(label,pageNo,disabled,active)=>{const b=document.createElement('button');b.className='page-btn'+(active?' active':'');b.textContent=label;b.disabled=!!disabled;if(!disabled&&!active)b.onclick=()=>{state.page=pageNo;apply();window.scrollTo({top:0,behavior:'smooth'})};pager.appendChild(b)};
   add('← Предыдущая',state.page-1,state.page<=1,false);
@@ -527,8 +530,10 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-action]');
 if(hits.length)apply();
 </script></body></html>"#,
     );
-    // Токен доступа (если включён) подставляется в JS-константу.
+    // Токен доступа (если включён) и точное общее число найденных файлов
+    // подставляются в JS-константы.
     out.replace("__TOKEN_Q__", &token_q_js)
+        .replace("__TOTAL__", &total.to_string())
 }
 
 /// Иконка/класс бейджа по расширению.

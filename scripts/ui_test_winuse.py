@@ -194,8 +194,8 @@ def main() -> int:
             desktop.bring_window_to_top(window.handle)
             time.sleep(0.8)
             box = window.bounding_box
-            # Поле поиска — по центру верхней части окна (панель 900x600).
-            field = (box.left + box.width // 2, box.top + 55)
+            # Поле поиска — в карточке ниже шапки (окно 900x600).
+            field = (box.left + box.width // 2, box.top + 95)
             set_query(desktop, field, "abc")
             time.sleep(1.5)
             alive = app.poll() is None

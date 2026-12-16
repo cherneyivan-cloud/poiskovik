@@ -54,6 +54,8 @@ enum Job {
     Searched {
         generation: u64,
         hits: Vec<SearchHit>,
+        /// Всего найдено совпадений (без обрезки limit).
+        total: usize,
     },
     /// Вотчер применил изменения файлов к индексу.
     IndexUpdated(String),
@@ -118,6 +120,8 @@ struct TraySetup {
 struct App {
     query: String,
     hits: Vec<SearchHit>,
+    /// Всего найдено совпадений (реальный total движка, без обрезки limit).
+    hits_total: usize,
     index: Option<std::sync::Arc<Engine>>,
     /// Поколение поиска: результаты от устаревших запросов отбрасываются.
     search_generation: u64,
@@ -255,6 +259,7 @@ impl App {
             rows_version: 0,
             rows_query: String::new(),
             egui_ctx: cc.egui_ctx.clone(),
+            hits_total: 0,
             index_error: false,
             loading: true,
             counts_cache: None,
@@ -751,15 +756,16 @@ impl App {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 // Фон окна: плавающая полупрозрачная панель с обводкой и тенью.
+                // Светлая тема: мягкая поверхность #F8FAFC, белые карточки и поля.
                 let frame = egui::Frame::none()
-                    .fill(panel_fill(250))
+                    .fill(c_bg())
                     .stroke(egui::Stroke::new(1.0_f32, c_border()))
                     .rounding(egui::Rounding::same(16.0))
                     .shadow(egui::epaint::Shadow {
-                        offset: egui::vec2(0.0, 12.0),
-                        blur: 34.0,
+                        offset: egui::vec2(0.0, 10.0),
+                        blur: 28.0,
                         spread: 0.0,
-                        color: egui::Color32::from_black_alpha(46),
+                        color: egui::Color32::from_black_alpha(30),
                     })
                     .outer_margin(egui::Margin::same(16.0))
                     .inner_margin(egui::Margin::same(16.0));
@@ -810,30 +816,40 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if menu_text(ui, "×").on_hover_text("Скрыть (Esc)").clicked() {
-                    self.hide_window(ctx);
-                }
-                if menu_text(ui, "—")
-                    .on_hover_text("Свернуть в трей")
+                if menu_text(ui, "✕")
+                    .on_hover_text("Скрыть в трей (Esc)")
                     .clicked()
                 {
                     self.close_window(ctx);
                 }
-                if menu_item(ui, MenuIcon::Gear, "Настройки")
+                ui.add_space(4.0);
+                let theme_note = if is_dark() {
+                    "Тема: Тёмная"
+                } else {
+                    "Тема: Светлая"
+                };
+                if menu_item_note(ui, MenuIcon::Gear, "Настройки", theme_note)
                     .on_hover_text("Папки, тема, индекс")
                     .clicked()
                 {
                     self.open_settings();
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if menu_item(ui, MenuIcon::Globe, "Расширенный поиск")
                     .on_hover_text("Результаты в браузере")
                     .clicked()
                 {
                     self.open_in_browser();
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                if pill_button(ui, "Индекс")
+                    .on_hover_text("Состояние индекса и папки")
+                    .clicked()
+                {
+                    self.show_info = !self.show_info;
+                }
                 if let Some(upd) = self.update.clone() {
+                    ui.add_space(4.0);
                     let label = if self.update_downloading {
                         format!("Загрузка обновления {}…", upd.version)
                     } else {
@@ -845,16 +861,17 @@ impl App {
                     {
                         self.start_update(ctx);
                     }
-                    ui.add_space(6.0);
                 }
+                ui.add_space(8.0);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(76.0, 20.0),
+                    egui::vec2(78.0, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         let (dot, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.0, c_green());
-                        ui.label(egui::RichText::new("В сети").color(c_text()).size(13.0));
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, c_online());
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new("В сети").color(c_online()).size(13.0));
                     },
                 );
             });
@@ -862,23 +879,32 @@ impl App {
 
         ui.add_space(12.0);
 
-        // Поле поиска: белая карточка с обводкой, лупой и подсказкой Esc.
+        // Поле поиска: белая карточка со скруглением 14px, мягкой лупой и клавишей Esc.
         egui::Frame::none()
             .fill(c_window())
             .stroke(egui::Stroke::new(1.0_f32, c_border()))
-            .rounding(egui::Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .rounding(egui::Rounding::same(14.0))
+            .shadow(egui::epaint::Shadow {
+                offset: egui::vec2(0.0, 2.0),
+                blur: 8.0,
+                spread: 0.0,
+                color: egui::Color32::from_black_alpha(10),
+            })
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     draw_magnifier(ui);
                     let resp = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.query)
-                                .hint_text("Поиск файлов")
+                                .hint_text(
+                                    egui::RichText::new("Поиск файлов")
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                )
                                 .font(egui::TextStyle::Heading)
                                 .text_color(c_text())
                                 .frame(false)
-                                .desired_width((ui.available_width() - 44.0).max(120.0)),
+                                .desired_width((ui.available_width() - 60.0).max(120.0)),
                         )
                         .on_hover_text(if self.advanced_query {
                             "Операторы: И/AND, ИЛИ/OR, НЕ/NOT или -слово, \"точная фраза\", \
@@ -898,7 +924,7 @@ impl App {
                     if resp.has_focus() && ctx.input(|i| i.focused) {
                         self.focus_query = false;
                     }
-                    ui.label(egui::RichText::new("Esc").color(c_muted()).size(11.0));
+                    let _ = esc_badge(ui);
                 });
             });
 
@@ -918,13 +944,13 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.indexing {
-                    "Индексация…"
-                } else {
-                    "⟳ Обновить индекс"
-                };
+                let label = "Индексация…";
                 if pill_button(ui, label)
-                    .on_hover_text("Переиндексировать сейчас")
+                    .on_hover_text(if self.indexing {
+                        "Идёт индексация"
+                    } else {
+                        "Запустить переиндексацию сейчас"
+                    })
                     .clicked()
                     && !self.indexing
                 {
@@ -939,21 +965,34 @@ impl App {
             ui.label(egui::RichText::new("Папка:").color(c_muted()).size(11.5));
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.dir_filter)
-                    .hint_text("часть пути, например ГИП")
-                    .desired_width(230.0)
+                    .hint_text(
+                        egui::RichText::new("часть пути...")
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    )
+                    .desired_width(250.0)
                     .text_color(c_text()),
             );
             if edit.changed() {
                 self.run_search();
             }
-            if !self.dir_filter.is_empty() && ui.small_button("×").clicked() {
+            if !self.dir_filter.is_empty()
+                && ui
+                    .small_button("×")
+                    .on_hover_text("Очистить фильтр по папке")
+                    .clicked()
+            {
                 self.dir_filter.clear();
                 self.run_search();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = format!("Сортировка: {}", self.sort.short_label());
+                let sort_color = if is_dark() {
+                    c_text()
+                } else {
+                    egui::Color32::from_rgb(71, 85, 105)
+                };
                 ui.menu_button(
-                    egui::RichText::new(label).color(c_text()).size(12.0),
+                    egui::RichText::new(label).color(sort_color).size(12.0),
                     |ui| {
                         for mode in SortMode::ALL {
                             if ui
@@ -1011,11 +1050,20 @@ impl App {
                 for (i, row) in rows.iter().enumerate() {
                     let selected = i == self.selected;
                     let fill = if selected { c_selected() } else { c_window() };
+                    let card_stroke = if selected {
+                        if is_dark() {
+                            egui::Color32::from_rgb(59, 130, 246)
+                        } else {
+                            egui::Color32::from_rgb(191, 219, 254)
+                        }
+                    } else {
+                        c_border()
+                    };
                     let card = egui::Frame::none()
                         .fill(fill)
-                        .stroke(egui::Stroke::new(1.0_f32, c_border()))
-                        .rounding(egui::Rounding::same(10.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .stroke(egui::Stroke::new(1.0_f32, card_stroke))
+                        .rounding(egui::Rounding::same(14.0))
+                        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 file_badge(ui, &row.name);
@@ -1047,6 +1095,7 @@ impl App {
                                     )
                                     .on_hover_text(&row.path);
                                     if let Some(job) = row.snippet_job.clone() {
+                                        ui.add_space(4.0);
                                         ui.label(job);
                                     }
                                     if selected {
@@ -1132,7 +1181,7 @@ impl App {
                     if selected && self.scroll_to_selected {
                         frame_resp.scroll_to_me(Some(egui::Align::Center));
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                 }
             });
         self.rows = rows;
@@ -1151,7 +1200,12 @@ impl App {
         // Левая и правая части строки не должны наезжать друг на друга: сначала
         // рисуем подсказку справа, затем левую часть в оставшемся месте с обрезкой
         // (длинное имя файла иначе перекрывает «Стрелки — выбор…»).
-        let mut left = format!("Найдено {} файлов", self.hits.len());
+        let total = if self.query.trim().is_empty() || !query_ready(&self.query) {
+            0
+        } else {
+            self.hits_total
+        };
+        let mut left = format!("Найдено {total} файлов");
         if self.indexing {
             left.push(' ');
             left.push_str(&match self.progress.as_ref() {
@@ -1252,11 +1306,11 @@ impl App {
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         let Some(index) = self.index.clone() else {
-            self.apply_search_results(generation, Vec::new());
+            self.apply_search_results(generation, Vec::new(), 0);
             return;
         };
         if !query_ready(&self.query) {
-            self.apply_search_results(generation, Vec::new());
+            self.apply_search_results(generation, Vec::new(), 0);
             return;
         }
         // Поиск — в фоновый поток: тяжёлый запрос не должен замораживать окно.
@@ -1275,8 +1329,9 @@ impl App {
             } else {
                 600
             };
-            let mut hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                index.search(
+            let mut narrowed = false;
+            let (mut hits, total) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                index.search_with_total(
                     &query,
                     &SearchOptions {
                         limit,
@@ -1286,33 +1341,44 @@ impl App {
                 )
             }))
             .unwrap_or_default();
-            let mut narrowed = filter != Filter::All;
-            if narrowed {
+            // Без клиентских фильтров показываем реальный total движка (а не limit),
+            // чтобы число найденных файлов совпадало с веб-страницей.
+            let mut narrowed_hits: Option<usize> = None;
+            if filter != Filter::All {
                 hits.retain(|h| filter.matches(&h.file_name));
+                narrowed = true;
+                narrowed_hits = Some(hits.len());
             }
             if !dir_filter.is_empty() {
                 hits.retain(|h| dir_matches(&h.path, &dir_filter));
                 narrowed = true;
+                narrowed_hits = Some(hits.len());
             }
             if let Some(cutoff) = sort.cutoff_ms(now_ms()) {
                 hits.retain(|h| h.mtime_ms >= cutoff);
                 hits.sort_by_key(|h| std::cmp::Reverse(h.mtime_ms));
                 narrowed = true;
+                narrowed_hits = Some(hits.len());
             }
             if narrowed {
                 hits.truncate(60);
             }
-            let _ = tx.send(Job::Searched { generation, hits });
+            let _ = tx.send(Job::Searched {
+                generation,
+                hits,
+                total: reported_found_count(total, narrowed_hits),
+            });
             egui_ctx.request_repaint();
         });
     }
 
-    /// Применяет результаты поиска, если они от актуального запроса.
-    fn apply_search_results(&mut self, generation: u64, hits: Vec<SearchHit>) {
+    /// Применяет результаты поиска, если они относятся к актуальному запросу.
+    fn apply_search_results(&mut self, generation: u64, hits: Vec<SearchHit>, total: usize) {
         if generation != self.search_generation {
             return;
         }
         self.hits = hits;
+        self.hits_total = total;
         self.hits_version = self.hits_version.wrapping_add(1);
         self.selected = 0;
         self.scroll_to_selected = true;
@@ -1375,8 +1441,12 @@ impl App {
                     self.apply_index_state(*state);
                     self.restart_watcher();
                 }
-                Job::Searched { generation, hits } => {
-                    self.apply_search_results(generation, hits);
+                Job::Searched {
+                    generation,
+                    hits,
+                    total,
+                } => {
+                    self.apply_search_results(generation, hits, total);
                 }
                 Job::IndexUpdated(msg) => {
                     if !self.indexing {
@@ -1638,6 +1708,12 @@ fn parse_roots(text: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .collect();
     storage::dedupe_roots(&roots)
+}
+
+/// Число в строке «Найдено N файлов»: без клиентских фильтров — точный total
+/// движка (без обрезки limit), с фильтрами — число после фильтрации.
+fn reported_found_count(total: usize, narrowed_hits: Option<usize>) -> usize {
+    narrowed_hits.unwrap_or(total)
 }
 
 /// Короткое имя файла для строки статуса (полный путь не влезает).
@@ -1976,16 +2052,16 @@ fn draw_app_icon(painter: &egui::Painter, rect: egui::Rect) {
     let p = |x: f32, y: f32| -> Pos2 { origin + egui::vec2(x * s, y * s) };
     let px = |v: f32| v * s;
 
-    // Тёмно-синий скруглённый квадрат с ярким светлым контуром.
+    // Сдержанная тёмно-синяя скруглённая плашка с мягким стальным контуром.
     let rounding = egui::Rounding::same(s * 0.22);
-    painter.rect_filled(rect, rounding, Color32::from_rgb(12, 43, 94));
+    painter.rect_filled(rect, rounding, Color32::from_rgb(32, 56, 90));
     painter.rect_stroke(
         rect.shrink(px(0.015)),
         egui::Rounding::same(s * 0.205),
-        Stroke::new(px(0.055).max(1.4), Color32::from_rgb(158, 236, 255)),
+        Stroke::new(px(0.05).max(1.3), Color32::from_rgb(203, 213, 225)),
     );
 
-    // Светлый лист документа со сгибом.
+    // Мягкий белый лист документа со сгибом.
     let sheet = vec![
         p(0.23, 0.17),
         p(0.45, 0.17),
@@ -1995,50 +2071,49 @@ fn draw_app_icon(painter: &egui::Painter, rect: egui::Rect) {
     ];
     painter.add(Shape::convex_polygon(
         sheet,
-        Color32::from_rgb(244, 251, 255),
-        Stroke::new(px(0.032).max(0.7), Color32::from_rgb(190, 228, 255)),
+        Color32::from_rgb(248, 250, 252),
+        Stroke::new(px(0.032).max(0.7), Color32::from_rgb(203, 213, 225)),
     ));
     painter.add(Shape::convex_polygon(
         vec![p(0.45, 0.17), p(0.61, 0.33), p(0.45, 0.33)],
-        Color32::from_rgb(190, 225, 255),
-        Stroke::new(px(0.028).max(0.6), Color32::from_rgb(226, 247, 255)),
+        Color32::from_rgb(226, 232, 240),
+        Stroke::new(px(0.028).max(0.6), Color32::from_rgb(203, 213, 225)),
     ));
 
-    // Строки текста на листе.
-    let line_stroke = Stroke::new(px(0.058).max(1.1), Color32::from_rgb(104, 162, 224));
+    // Спокойные серо-стальные строки на листе.
+    let line_stroke = Stroke::new(px(0.055).max(1.1), Color32::from_rgb(182, 196, 214));
     for (y, x1) in [(0.39, 0.43), (0.50, 0.40), (0.61, 0.43)] {
         painter.line_segment([p(0.29, y), p(x1, y)], line_stroke);
     }
 
-    // Ручка лупы: тёмная обводка + яркая бирюзово-голубая заливка.
+    // Ручка лупы: тёмно-синяя со стальным оттенком, без неона.
     let center = p(0.61, 0.55);
     let radius = px(0.20);
     let dir = std::f32::consts::FRAC_1_SQRT_2;
     let start = center + egui::vec2(radius * dir * 0.72, radius * dir * 0.72);
     let end = center + egui::vec2(px(0.295), px(0.295));
-    let outline = Color32::from_rgb(7, 36, 82);
-    let cyan = Color32::from_rgb(78, 223, 255);
+    let outline = Color32::from_rgb(30, 41, 59);
+    let steel_navy = Color32::from_rgb(71, 93, 124);
     let outline_w = px(0.15).max(2.8);
     let handle_w = px(0.095).max(1.8);
     painter.line_segment([start, end], Stroke::new(outline_w, outline));
     painter.circle_filled(start, outline_w * 0.5, outline);
     painter.circle_filled(end, outline_w * 0.5, outline);
-    painter.line_segment([start, end], Stroke::new(handle_w, cyan));
-    painter.circle_filled(start, handle_w * 0.5, cyan);
-    painter.circle_filled(end, handle_w * 0.5, cyan);
+    painter.line_segment([start, end], Stroke::new(handle_w, steel_navy));
+    painter.circle_filled(start, handle_w * 0.5, steel_navy);
+    painter.circle_filled(end, handle_w * 0.5, steel_navy);
 
-    // Стекло и яркий ободок линзы.
+    // Классическая сине-стальная линза и серебристый ободок.
     painter.circle_filled(
         center,
         radius,
-        Color32::from_rgba_unmultiplied(136, 232, 255, 46),
+        Color32::from_rgba_unmultiplied(74, 127, 183, 120),
     );
     painter.circle_stroke(
         center,
         radius,
-        Stroke::new(px(0.105).max(2.0), Color32::from_rgb(72, 222, 255)),
+        Stroke::new(px(0.105).max(2.0), Color32::from_rgb(148, 163, 184)),
     );
-    // Светлый блик по верхней-левой дуге (читаемость лупы на тёмном фоне).
     let mut arc = Vec::with_capacity(17);
     for i in 0..=16 {
         let angle = 3.49 + (i as f32 / 16.0) * 1.10; // ~200°..263°
@@ -2046,15 +2121,15 @@ fn draw_app_icon(painter: &egui::Painter, rect: egui::Rect) {
     }
     painter.add(Shape::line(
         arc,
-        Stroke::new(px(0.04).max(0.7), Color32::from_rgb(235, 252, 255)),
+        Stroke::new(px(0.038).max(0.7), Color32::from_rgb(226, 232, 240)),
     ));
 }
 
 /// Подбирает системный шрифт с кириллицей (Windows/иначе — по возможности).
 /// Цвета светлой темы (по макету).
-/// Цвет заголовка «Поисковик» в шапке: глубокий графит на светлой панели,
+/// Цвет заголовка «Поисковик» в шапке: тёмно-графитовый на светлой панели,
 /// почти белый на тёмной панели/тёмной теме (высокий контраст).
-const C_TITLE_ON_LIGHT: egui::Color32 = egui::Color32::from_rgb(15, 23, 42);
+const C_TITLE_ON_LIGHT: egui::Color32 = egui::Color32::from_rgb(30, 41, 59);
 const C_TITLE_ON_DARK: egui::Color32 = egui::Color32::from_rgb(248, 250, 252);
 
 fn title_color_for(dark: bool) -> egui::Color32 {
@@ -2074,14 +2149,20 @@ const C_WINDOW: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
 const C_BORDER: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
 const C_TEXT: egui::Color32 = egui::Color32::from_rgb(30, 41, 59);
 const C_MUTED: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
-const C_ACCENT: egui::Color32 = egui::Color32::from_rgb(29, 78, 216);
-const C_CHIP_ACTIVE_BG: egui::Color32 = egui::Color32::from_rgb(219, 234, 254);
-const C_SELECTED: egui::Color32 = egui::Color32::from_rgb(239, 246, 255);
-const C_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(253, 224, 71);
-const C_GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
-const C_PDF: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
-const C_XLS: egui::Color32 = egui::Color32::from_rgb(22, 163, 74);
-const C_DOC: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
+/// Спокойный сине-стальной акцент (активная вкладка, ссылки).
+const C_ACCENT: egui::Color32 = egui::Color32::from_rgb(30, 64, 175);
+/// Активная вкладка «Все»: нежно-голубая плашка #EFF6FF.
+const C_CHIP_ACTIVE_BG: egui::Color32 = egui::Color32::from_rgb(239, 246, 255);
+/// Мягкая подсветка выбранной карточки (не спорит с активной вкладкой).
+const C_SELECTED: egui::Color32 = egui::Color32::from_rgb(241, 245, 249);
+/// Мягкая песочно-жёлтая подсветка совпадений #FEF08A.
+const C_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(254, 240, 138);
+/// Приглушённый зелёный индикатор сети.
+const C_ONLINE: egui::Color32 = egui::Color32::from_rgb(74, 124, 94);
+/// Естественные приглушённые цвета бейджей типов файлов.
+const C_PDF: egui::Color32 = egui::Color32::from_rgb(180, 83, 75);
+const C_XLS: egui::Color32 = egui::Color32::from_rgb(79, 138, 107);
+const C_DOC: egui::Color32 = egui::Color32::from_rgb(74, 111, 165);
 
 /// Активная тема приложения (переключается кнопкой в шапке).
 static DARK_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2161,7 +2242,24 @@ fn c_highlight() -> egui::Color32 {
     C_HIGHLIGHT
 }
 fn c_green() -> egui::Color32 {
-    C_GREEN
+    C_ONLINE
+}
+fn c_online() -> egui::Color32 {
+    C_ONLINE
+}
+fn c_chip_active_border() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(59, 130, 246)
+    } else {
+        egui::Color32::from_rgb(191, 219, 254)
+    }
+}
+fn c_neutral_text() -> egui::Color32 {
+    if is_dark() {
+        c_text()
+    } else {
+        egui::Color32::from_rgb(71, 85, 105)
+    }
 }
 fn c_pdf() -> egui::Color32 {
     C_PDF
@@ -2204,7 +2302,7 @@ fn install_theme(ctx: &egui::Context, dark: bool) {
         w.bg_fill = c_window();
         w.weak_bg_fill = c_window();
         w.fg_stroke = egui::Stroke::new(1.0_f32, c_text());
-        w.rounding = egui::Rounding::same(8.0);
+        w.rounding = egui::Rounding::same(10.0);
     }
     v.widgets.hovered.weak_bg_fill = c_hover();
     v.widgets.active.weak_bg_fill = if dark {
@@ -2265,13 +2363,13 @@ fn url_encode_component(value: &str) -> String {
 /// Рисует иконку лупы (в системном шрифте нет эмодзи-глифа).
 fn draw_magnifier(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-    let color = c_muted();
+    let color = egui::Color32::from_rgb(148, 163, 184);
     let center = rect.center() + egui::vec2(-1.5, -1.5);
     ui.painter()
-        .circle_stroke(center, 6.0, egui::Stroke::new(1.8_f32, color));
+        .circle_stroke(center, 6.0, egui::Stroke::new(1.7_f32, color));
     ui.painter().line_segment(
         [center + egui::vec2(4.4, 4.4), center + egui::vec2(8.5, 8.5)],
-        egui::Stroke::new(2.0_f32, color),
+        egui::Stroke::new(1.9_f32, color),
     );
 }
 
@@ -2415,6 +2513,57 @@ fn draw_arrows(ui: &mut egui::Ui) {
     );
 }
 
+/// Пункт меню шапки с иконкой, подписью и приглушённой пометкой справа
+/// (например, «Настройки» · «Тема: Светлая»).
+fn menu_item_note(ui: &mut egui::Ui, icon: MenuIcon, text: &str, note: &str) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), c_text());
+    let note_color = if is_dark() {
+        egui::Color32::from_rgb(148, 163, 184)
+    } else {
+        egui::Color32::from_rgb(100, 116, 139)
+    };
+    let note_galley = ui.painter().layout_no_wrap(
+        note.to_owned(),
+        egui::FontId::proportional(11.0),
+        note_color,
+    );
+    let icon_w = 14.0;
+    let gap = 4.0;
+    let gap2 = 6.0;
+    let pad_x = 8.0;
+    let w = pad_x * 2.0 + icon_w + gap + galley.size().x + gap2 + note_galley.size().x;
+    let h = (galley.size().y.max(note_galley.size().y) + 12.0).max(26.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(10.0), c_hover());
+    }
+    let cy = rect.center().y;
+    let icon_center = egui::pos2(rect.left() + pad_x + icon_w / 2.0, cy);
+    let p = ui.painter();
+    match icon {
+        MenuIcon::Globe => draw_globe_at(p, icon_center),
+        MenuIcon::Gear => draw_gear_at(p, icon_center),
+    }
+    let text_x = rect.left() + pad_x + icon_w + gap;
+    p.galley(
+        egui::pos2(text_x, cy - galley.size().y / 2.0),
+        galley.clone(),
+        c_text(),
+    );
+    p.galley(
+        egui::pos2(
+            text_x + galley.size().x + gap2,
+            cy - note_galley.size().y / 2.0,
+        ),
+        note_galley,
+        note_color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Пункт меню в шапке — плоский текст с мягким hover; кликабельна вся строка.
 fn menu_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let galley =
@@ -2428,7 +2577,7 @@ fn menu_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, egui::Rounding::same(8.0), c_hover());
+            .rect_filled(rect, egui::Rounding::same(10.0), c_hover());
     }
     ui.painter().galley(
         egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0),
@@ -2438,21 +2587,22 @@ fn menu_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Кнопка-фильтр (чип): активный — мягкий синий фон и тёмно-синий текст.
+/// Кнопка-фильтр (чип): активная — нежно-голубая #EFF6FF с текстом #1E40AF,
+/// нейтральные — белые с мягкой обводкой; скругление 10px.
 fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
-    let (fill, color) = if active {
-        (c_chip_active_bg(), c_accent())
+    let (fill, color, border) = if active {
+        (c_chip_active_bg(), c_accent(), c_chip_active_border())
     } else {
-        (c_window(), c_text())
+        (c_window(), c_neutral_text(), c_border())
     };
+    let label = egui::RichText::new(text).color(color).size(12.5);
+    let label = if active { label.strong() } else { label };
     egui::Frame::none()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, c_border()))
-        .rounding(egui::Rounding::same(8.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(color).size(12.5))
-        })
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+        .show(ui, |ui| ui.label(label))
         .response
         .interact(egui::Sense::click())
 }
@@ -2495,13 +2645,31 @@ fn draw_left_arrow(ui: &mut egui::Ui) {
     );
 }
 
+/// Клавиша `Esc` в поле поиска: мягкая скруглённая плашка.
+fn esc_badge(ui: &mut egui::Ui) -> egui::Response {
+    let fill = if is_dark() {
+        egui::Color32::from_rgb(30, 41, 59)
+    } else {
+        egui::Color32::from_rgb(248, 250, 252)
+    };
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, c_border()))
+        .rounding(egui::Rounding::same(7.0))
+        .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new("Esc").color(c_muted()).size(10.5))
+        })
+        .response
+}
+
 /// Кнопка-пилюля (обновление индекса): белая с обводкой.
 fn pill_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     egui::Frame::none()
         .fill(c_window())
         .stroke(egui::Stroke::new(1.0_f32, c_border()))
-        .rounding(egui::Rounding::same(8.0))
-        .inner_margin(egui::Margin::symmetric(12.0, 5.0))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(c_text()).size(12.5))
         })
@@ -2539,23 +2707,26 @@ fn snippet_line(row: &RowData, query: &str) -> Option<egui::text::LayoutJob> {
         return None;
     }
     let fmt = egui::TextFormat {
-        color: c_muted(),
-        font_id: egui::FontId::proportional(12.0),
+        color: if is_dark() {
+            c_muted()
+        } else {
+            egui::Color32::from_rgb(71, 85, 105)
+        },
+        font_id: egui::FontId::proportional(12.5),
         ..Default::default()
     };
     let hi = egui::TextFormat {
         background: c_highlight(),
-        color: C_TEXT,
-        font_id: egui::FontId::proportional(12.0),
+        color: egui::Color32::from_rgb(30, 41, 59),
+        font_id: egui::FontId::proportional(12.5),
         ..Default::default()
     };
-    // Показываем ~70 символов до первого вхождения и ~80 после последнего.
+    // Показываем ~70 символов до вхождения и ~80 после него.
     let start = tail_start(&row.snippet[..a], 70);
     let end = b + head_end(&row.snippet[b..], 80);
     let mut job = egui::text::LayoutJob::default();
-    job.append(&format!("{}: «…", row.kind), 0.0, fmt.clone());
+    job.append(&format!("{}: ", row.kind), 0.0, fmt.clone());
     push_highlighted(&mut job, &row.snippet[start..end], query, &fmt, &hi);
-    job.append("…»", 0.0, fmt);
     Some(job)
 }
 
@@ -2660,7 +2831,7 @@ fn file_badge(ui: &mut egui::Ui, name: &str) {
     let (color, label) = badge_style(name);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
     ui.painter()
-        .rect_filled(rect, egui::Rounding::same(9.0), color);
+        .rect_filled(rect, egui::Rounding::same(10.0), color);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2680,8 +2851,8 @@ fn badge_style(name: &str) -> (egui::Color32, &'static str) {
         "xls" | "xlsx" | "xlsm" | "ods" | "csv" | "tsv" => (c_xls(), "XLSX"),
         "doc" | "docx" | "odt" | "rtf" => (c_doc(), "DOCX"),
         "txt" | "md" | "markdown" | "tex" => (egui::Color32::from_rgb(100, 116, 139), "TXT"),
-        "ppt" | "pptx" | "odp" => (egui::Color32::from_rgb(234, 88, 12), "PPTX"),
-        "zip" | "7z" | "rar" => (egui::Color32::from_rgb(180, 83, 9), "ZIP"),
+        "ppt" | "pptx" | "odp" => (egui::Color32::from_rgb(168, 107, 76), "PPTX"),
+        "zip" | "7z" | "rar" => (egui::Color32::from_rgb(154, 123, 80), "ZIP"),
         _ => (egui::Color32::from_rgb(100, 116, 139), "FILE"),
     }
 }
@@ -3827,7 +3998,7 @@ mod tests {
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         }
         let light_title = title_color_for(false);
-        assert_eq!(light_title, egui::Color32::from_rgb(15, 23, 42), "#0F172A");
+        assert_eq!(light_title, egui::Color32::from_rgb(30, 41, 59), "#1E293B");
         assert!(
             contrast(light_title, C_BG) >= 10.0,
             "контраст на светлом фоне: {}",
@@ -3857,41 +4028,42 @@ mod tests {
     }
 
     #[test]
-    fn app_icon_has_bright_cyan_lens_and_light_document_on_dark_outline() {
+    fn app_icon_has_soft_document_steel_lens_and_light_outline() {
         let icon = app_icon_data();
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
         assert_eq!(icon.rgba[3], 0, "прозрачное поле вокруг скруглённой иконки");
         let mut opaque = 0usize;
-        let mut bright_cyan = 0usize;
+        let mut steel = 0usize;
         let mut light = 0usize;
         for px in icon.rgba.as_chunks::<4>().0 {
             let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
             if a > 180 {
                 opaque += 1;
-                if g > 170 && b > 190 && r < 190 {
-                    bright_cyan += 1;
+                if b > r.saturating_add(30) && g > 90 && b > 130 {
+                    steel += 1;
                 }
-                if r > 200 && g > 215 && b > 225 {
+                if r > 190 && g > 200 && b > 210 {
                     light += 1;
                 }
             }
         }
         assert!(opaque > 20_000, "иконка должна быть плотной: {opaque}");
         assert!(
-            bright_cyan > 3_000,
-            "нужна яркая бирюзово-голубая лупа/контур: {bright_cyan}"
+            steel > 3_000,
+            "нужна спокойная сине-стальная лупа/плашка: {steel}"
         );
         assert!(
-            light > 1_500,
-            "нужен светлый лист документа/контур: {light}"
+            light > 5_000,
+            "нужен мягкий светлый лист документа/контур: {light}"
         );
-        // Верхняя кромка скруглённого квадрата — яркий светлый контур, не сливающийся с тёмным фоном.
-        let edge = &icon.rgba[(16 * 256 + 128) * 4..(16 * 256 + 128) * 4 + 4];
+        // Верхняя кромка скруглённой плашки — светлый серебристый контур,
+        // не сливающийся со светлым фоном и не неоновый.
+        let edge = &icon.rgba[(13 * 256 + 128) * 4..(13 * 256 + 128) * 4 + 4];
         assert!(edge[3] > 200, "контур должен быть непрозрачным");
         assert!(
-            edge[1] > 200 && edge[2] > 230,
-            "верхний контур должен быть светлым бирюзово-голубым: {edge:?}"
+            edge[0] > 180 && edge[1] > 200 && edge[2] > 220,
+            "верхний контур должен быть мягким светло-серым: {edge:?}"
         );
     }
 
@@ -4317,6 +4489,14 @@ mod tests {
     }
 
     #[test]
+    fn found_count_uses_real_total_instead_of_limit() {
+        // Движок отдал 200 хитов при реальном total=543: без фильтров показываем 543.
+        assert_eq!(reported_found_count(543, None), 543);
+        // С клиентским фильтром показываем число после фильтрации.
+        assert_eq!(reported_found_count(543, Some(37)), 37);
+    }
+
+    #[test]
     fn snippet_kind_matches_extension_and_category() {
         assert_eq!(snippet_kind("a.xlsx", Category::Office), "Лист");
         assert_eq!(snippet_kind("a.csv", Category::Text), "Лист");
@@ -4334,9 +4514,13 @@ mod tests {
         assert_eq!(C_BORDER, egui::Color32::from_rgb(226, 232, 240));
         assert_eq!(C_TEXT, egui::Color32::from_rgb(30, 41, 59));
         assert_eq!(C_MUTED, egui::Color32::from_rgb(100, 116, 139));
-        assert_eq!(C_CHIP_ACTIVE_BG, egui::Color32::from_rgb(219, 234, 254));
-        assert_eq!(C_ACCENT, egui::Color32::from_rgb(29, 78, 216));
-        assert_eq!(C_SELECTED, egui::Color32::from_rgb(239, 246, 255));
-        assert_eq!(C_HIGHLIGHT, egui::Color32::from_rgb(253, 224, 71));
+        assert_eq!(C_CHIP_ACTIVE_BG, egui::Color32::from_rgb(239, 246, 255));
+        assert_eq!(C_ACCENT, egui::Color32::from_rgb(30, 64, 175));
+        assert_eq!(C_SELECTED, egui::Color32::from_rgb(241, 245, 249));
+        assert_eq!(C_HIGHLIGHT, egui::Color32::from_rgb(254, 240, 138));
+        assert_eq!(C_ONLINE, egui::Color32::from_rgb(74, 124, 94));
+        assert_eq!(C_PDF, egui::Color32::from_rgb(180, 83, 75));
+        assert_eq!(C_XLS, egui::Color32::from_rgb(79, 138, 107));
+        assert_eq!(C_DOC, egui::Color32::from_rgb(74, 111, 165));
     }
 }
