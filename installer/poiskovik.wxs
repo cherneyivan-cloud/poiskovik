@@ -18,11 +18,12 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ProgramMenuDir" Name="Поисковик">
         <Component Id="StartMenuShortcut" Guid="{A1B2C3D4-1111-4222-9333-1234567890AB}">
+          <!-- Без Icon="...": ярлык берёт иконку из target\poiskovik.exe и не
+               зависит от устаревшей копии в %APPDATA%\Microsoft\Installer. -->
           <Shortcut Id="PoiskovikShortcut"
                     Name="Поисковик"
                     Target="[INSTALLFOLDER]poiskovik.exe"
-                    WorkingDirectory="INSTALLFOLDER"
-                    Icon="poiskovikIcon" />
+                    WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="ProgramMenuDir" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\Poiskovik" Name="installed"
                          Type="integer" Value="1" KeyPath="yes" />
