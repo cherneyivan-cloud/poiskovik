@@ -323,7 +323,9 @@ fn apply_impl(
 
     let updated_docs = batch.len();
     if !batch.is_empty() {
-        writer.upsert(&batch).map_err(|e| format!("Tantivy: {e}"))?;
+        writer
+            .upsert_owned(&mut batch)
+            .map_err(|e| format!("Tantivy: {e}"))?;
     }
     if !delete_keys.is_empty() {
         writer

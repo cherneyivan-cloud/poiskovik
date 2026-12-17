@@ -289,7 +289,9 @@ pub fn index_folders_streaming(
                         batch.push((doc, hash));
                     }
                     if !batch.is_empty() {
-                        writer.upsert(&batch).map_err(|e| format!("Tantivy: {e}"))?;
+                        writer
+                            .upsert_owned(&mut batch)
+                            .map_err(|e| format!("Tantivy: {e}"))?;
                         appended += batch.len() as u64;
                         since_commit += batch.len();
                     }

@@ -177,67 +177,92 @@ impl Fields {
 #[derive(Clone, Default)]
 struct GdTokenizer;
 
-struct GdTokenStream {
-    tokens: Vec<tantivy::tokenizer::Token>,
-    cursor: usize,
+struct GdTokenStream<'a> {
+    text: &'a str,
+    chars: std::str::CharIndices<'a>,
+    start: Option<usize>,
+    position: usize,
+    current: tantivy::tokenizer::Token,
 }
 
-impl Tokenizer for GdTokenizer {
-    type TokenStream<'a> = GdTokenStream;
-
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
-        let mut tokens = Vec::new();
-        let mut position = 0usize;
-        let mut start: Option<usize> = None;
-        let mut push = |from: usize, to: usize, position: &mut usize| {
-            let raw = &text[from..to];
-            if raw.is_empty() {
-                return;
-            }
-            let lowered = crate::tokenizer::lowercase(raw);
-            let term = crate::tokenizer::stem(&lowered);
-            if term.is_empty() {
-                return;
-            }
-            tokens.push(tantivy::tokenizer::Token {
-                offset_from: from,
-                offset_to: to,
-                position: *position,
-                text: term,
-                position_length: 1,
-            });
-            *position += 1;
+impl GdTokenStream<'_> {
+    /// Готовит очередной токен в `current`; пустые/не дающие стема слова пропускает.
+    fn publish(&mut self, from: usize, to: usize) -> bool {
+        let raw = &self.text[from..to];
+        if raw.is_empty() {
+            return false;
+        }
+        let lowered = crate::tokenizer::lowercase(raw);
+        let term = crate::tokenizer::stem(&lowered);
+        if term.is_empty() {
+            return false;
+        }
+        self.current = tantivy::tokenizer::Token {
+            offset_from: from,
+            offset_to: to,
+            position: self.position,
+            text: term,
+            position_length: 1,
         };
-        for (idx, ch) in text.char_indices() {
-            if crate::tokenizer::is_word_char(ch) {
-                start.get_or_insert(idx);
-            } else if let Some(from) = start.take() {
-                push(from, idx, &mut position);
-            }
-        }
-        if let Some(from) = start {
-            push(from, text.len(), &mut position);
-        }
-        GdTokenStream { tokens, cursor: 0 }
+        self.position += 1;
+        true
     }
 }
 
-impl TokenStream for GdTokenStream {
+impl Tokenizer for GdTokenizer {
+    type TokenStream<'a> = GdTokenStream<'a>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        // Токены выдаются потоково: раньше здесь собирался Vec<Token> на весь
+        // документ, и на огромном файле (сотни мегабайт текста) Vec вырастал
+        // в гигабайты и ронял процесс OOM-abort'ом без записи в panic.log.
+        GdTokenStream {
+            text,
+            chars: text.char_indices(),
+            start: None,
+            position: 0,
+            current: tantivy::tokenizer::Token {
+                offset_from: 0,
+                offset_to: 0,
+                position: 0,
+                text: String::new(),
+                position_length: 1,
+            },
+        }
+    }
+}
+
+impl TokenStream for GdTokenStream<'_> {
     fn advance(&mut self) -> bool {
-        if self.cursor < self.tokens.len() {
-            self.cursor += 1;
-            true
-        } else {
-            false
+        loop {
+            match self.chars.next() {
+                Some((idx, ch)) => {
+                    if crate::tokenizer::is_word_char(ch) {
+                        self.start.get_or_insert(idx);
+                    } else if let Some(from) = self.start.take()
+                        && self.publish(from, idx)
+                    {
+                        return true;
+                    }
+                }
+                None => {
+                    if let Some(from) = self.start.take()
+                        && self.publish(from, self.text.len())
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+            }
         }
     }
 
     fn token(&self) -> &tantivy::tokenizer::Token {
-        &self.tokens[self.cursor - 1]
+        &self.current
     }
 
     fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
-        &mut self.tokens[self.cursor - 1]
+        &mut self.current
     }
 }
 
@@ -1023,27 +1048,49 @@ impl StreamWriter {
     }
 
     /// Добавляет или заменяет документы (по ключу пути) с их хэшами.
+    /// Для потоковой индексации используйте [`StreamWriter::upsert_owned`]:
+    /// он переносит `content` в Tantivy без лишней копии строки.
     pub fn upsert(&mut self, docs: &[(Document, u64)]) -> Result<(), String> {
         for (doc, hash) in docs {
-            let key = doc_key(&doc.path);
-            self.writer
-                .delete_term(Term::from_field_text(self.fields.key, &key));
-            let mut td = TantivyDocument::default();
-            td.add_text(self.fields.key, &key);
-            td.add_text(self.fields.path, &doc.path);
-            td.add_text(self.fields.path_lc, doc.path.to_lowercase());
-            td.add_text(self.fields.name, &doc.file_name);
-            td.add_text(self.fields.title, doc.title.as_deref().unwrap_or(""));
-            td.add_text(self.fields.content, &doc.content);
-            td.add_text(self.fields.ext, ext_of(&doc.file_name));
-            td.add_text(self.fields.category, doc.category.as_xml_str());
-            if let Some(hash_field) = self.fields.hash {
-                td.add_u64(hash_field, *hash);
-            }
-            td.add_u64(self.fields.size, doc.size);
-            td.add_i64(self.fields.mtime, doc.mtime_ms);
-            self.writer.add_document(td).map_err(|e| e.to_string())?;
+            let content = doc.content.clone();
+            self.push_document(doc, *hash, content)?;
         }
+        Ok(())
+    }
+
+    /// Как [`StreamWriter::upsert`], но забирает `Document` из среза и переносит
+    /// его `content` (без клонирования) в Tantivy-документ. На больших файлах
+    /// это вдвое снижает пиковую память при постановке в очередь индексатора.
+    pub fn upsert_owned(&mut self, docs: &mut [(Document, u64)]) -> Result<(), String> {
+        for (doc, hash) in docs.iter_mut() {
+            let content = std::mem::take(&mut doc.content);
+            self.push_document(doc, *hash, content)?;
+        }
+        Ok(())
+    }
+
+    fn push_document(&mut self, doc: &Document, hash: u64, content: String) -> Result<(), String> {
+        let key = doc_key(&doc.path);
+        self.writer
+            .delete_term(Term::from_field_text(self.fields.key, &key));
+        let mut td = TantivyDocument::default();
+        td.add_text(self.fields.key, &key);
+        td.add_text(self.fields.path, &doc.path);
+        td.add_text(self.fields.path_lc, doc.path.to_lowercase());
+        td.add_text(self.fields.name, &doc.file_name);
+        td.add_text(self.fields.title, doc.title.as_deref().unwrap_or(""));
+        td.add_field_value(
+            self.fields.content,
+            tantivy::schema::OwnedValue::Str(content),
+        );
+        td.add_text(self.fields.ext, ext_of(&doc.file_name));
+        td.add_text(self.fields.category, doc.category.as_xml_str());
+        if let Some(hash_field) = self.fields.hash {
+            td.add_u64(hash_field, hash);
+        }
+        td.add_u64(self.fields.size, doc.size);
+        td.add_i64(self.fields.mtime, doc.mtime_ms);
+        self.writer.add_document(td).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1303,6 +1350,49 @@ mod tests {
         }
         assert!(!terms.is_empty());
         assert!(terms.iter().all(|t| !t.is_empty()));
+    }
+
+    #[test]
+    fn tokenizer_stream_advances_lazily_with_positions() {
+        let mut t = GdTokenizer;
+        let mut stream = t.token_stream("hello, world world");
+        let mut seen = Vec::new();
+        while stream.advance() {
+            let tok = stream.token();
+            seen.push((
+                tok.offset_from,
+                tok.offset_to,
+                tok.position,
+                tok.position_length,
+                tok.text.clone(),
+            ));
+        }
+        assert_eq!(seen.len(), 3, "три слова: {seen:?}");
+        assert_eq!((seen[0].0, seen[0].1, seen[0].2), (0, 5, 0));
+        assert_eq!((seen[1].0, seen[1].1, seen[1].2), (7, 12, 1));
+        assert_eq!((seen[2].0, seen[2].1, seen[2].2), (13, 18, 2));
+        assert!(seen.iter().all(|t| t.3 == 1 && !t.4.is_empty()));
+        assert!(!stream.advance());
+    }
+
+    #[test]
+    fn tokenizer_handles_large_text_without_collecting_tokens() {
+        // Без Vec<Token> потоковый токенизатор переваривает большой текст
+        // с постоянным потреблением памяти (раньше здесь рос Vec на все слова).
+        let mut text = String::with_capacity(2 * 1024 * 1024);
+        for i in 0..60_000 {
+            text.push_str("проектная документация ");
+            if i % 100 == 0 {
+                text.push('\n');
+            }
+        }
+        let mut t = GdTokenizer;
+        let mut stream = t.token_stream(&text);
+        let mut count = 0usize;
+        while stream.advance() {
+            count += 1;
+        }
+        assert_eq!(count, 120_000);
     }
 
     #[test]
