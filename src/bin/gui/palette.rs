@@ -5,50 +5,9 @@ use super::*;
 impl App {
     /// Палитра команд: поиск, фильтры, список результатов и строка статуса.
     pub(super) fn draw_palette(&mut self, ctx: &egui::Context) {
-        if !self.centered {
-            self.center_window(ctx);
-            self.centered = true;
-        }
-        // Скрытие при потере фокуса (не мешаем настройкам и диалогам выбора папок).
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        if self.was_focused && !focused && !self.show_settings && !self.show_info {
-            self.hide_window(ctx);
-        }
-        self.was_focused = focused;
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show(ctx, |ui| {
-                // Фон окна: плавающая полупрозрачная панель с обводкой и тенью.
-                // Светлая тема: мягкая поверхность #F8FAFC, белые карточки и поля.
-                let frame = egui::Frame::none()
-                    .fill(c_bg())
-                    .stroke(egui::Stroke::new(1.0_f32, c_border()))
-                    .rounding(egui::Rounding::same(16.0))
-                    .shadow(egui::epaint::Shadow {
-                        offset: egui::vec2(0.0, 10.0),
-                        blur: 28.0,
-                        spread: 0.0,
-                        color: egui::Color32::from_black_alpha(30),
-                    })
-                    .outer_margin(egui::Margin::same(16.0))
-                    .inner_margin(egui::Margin::same(16.0));
-                // Кнопка «✕», «Настройки» и остальные элементы шапки рисуются
-                // поверх фона и обрабатывают клики сами; на пустом месте шапки
-                // срабатывает drag фона, и окно можно тянуть за всю шапку.
-                let window_bg = ui.interact(
-                    ui.available_rect_before_wrap(),
-                    ui.id().with("window_bg_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.palette_content(ctx, ui);
-                });
-                if window_bg.drag_started() {
-                    begin_window_drag(ctx);
-                }
-            });
+        panels::show_styled_panel(ctx, "palette", |ui| {
+            self.palette_content(ctx, ui);
+        });
     }
 
     /// Содержимое палитры (без фона).
@@ -83,7 +42,7 @@ impl App {
                 begin_window_drag(ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if menu_text(ui, "✕")
+                if close_button(ui)
                     .on_hover_text("Скрыть в трей (Esc)")
                     .clicked()
                 {

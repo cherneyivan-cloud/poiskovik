@@ -249,15 +249,6 @@ pub(super) fn c_doc() -> egui::Color32 {
     C_DOC
 }
 
-/// Фон панели с заданной прозрачностью (стеклянный эффект) под текущую тему.
-pub(super) fn panel_fill(alpha: u8) -> egui::Color32 {
-    if is_dark() {
-        egui::Color32::from_rgba_unmultiplied(30, 41, 59, alpha)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
-    }
-}
-
 /// Устанавливает светлую или тёмную тему с мягкими скруглениями.
 pub(super) fn install_theme(ctx: &egui::Context, dark: bool) {
     set_dark(dark);

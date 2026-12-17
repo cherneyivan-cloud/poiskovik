@@ -1,0 +1,737 @@
+//! Панели «Настройки» и «Индекс» в едином стиле с главным окном.
+//!
+//! Все три экрана используют одну рамку (`show_styled_panel`): скруглённые углы,
+//! фон/границы/тень, перетаскивание окна за свободную область и кнопку скрытия
+//! в трей. Раньше настройки рисовались отдельной копией рамки без drag, а
+//! сведения об индексе — стандартным `egui::Window` с чужим оформлением.
+
+use super::*;
+
+/// Окно-панель в стиле основного приложения с перетаскиванием за фон.
+pub(super) fn show_styled_panel(
+    ctx: &egui::Context,
+    id_salt: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none())
+        .show(ctx, |ui| {
+            // Фон регистрируется до содержимого: кнопки, поля и прокрутка
+            // получают клики первыми, а пустая область/заголовок двигают окно.
+            let window_bg = ui.interact(
+                ui.available_rect_before_wrap(),
+                ui.id().with(("window_bg_drag", id_salt)),
+                egui::Sense::click_and_drag(),
+            );
+            let frame = egui::Frame::none()
+                .fill(c_bg())
+                .stroke(egui::Stroke::new(1.0_f32, c_border()))
+                .rounding(egui::Rounding::same(16.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 10.0),
+                    blur: 28.0,
+                    spread: 0.0,
+                    color: egui::Color32::from_black_alpha(30),
+                })
+                .outer_margin(egui::Margin::same(16.0))
+                .inner_margin(egui::Margin::same(16.0));
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add_contents(ui);
+            });
+            if window_bg.drag_started() {
+                begin_window_drag(ctx);
+            }
+        });
+}
+
+/// Верхняя строка служебной панели: «Назад» слева, скрытие в трей справа.
+/// Возвращает `(нажата_назад, запрошено_скрытие)`.
+fn panel_header(ui: &mut egui::Ui, back_hint: &str) -> (bool, bool) {
+    let mut back = false;
+    let mut hide = false;
+    ui.horizontal(|ui| {
+        if back_button(ui).on_hover_text(back_hint).clicked() {
+            back = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if close_button(ui)
+                .on_hover_text("Скрыть в трей (Esc)")
+                .clicked()
+            {
+                // Как у главного окна: приложение сворачивается в трей.
+                hide = true;
+            }
+        });
+    });
+    (back, hide)
+}
+
+fn format_count(n: usize) -> String {
+    let raw = n.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (raw.len() - i).is_multiple_of(3) {
+            out.push('\u{2009}');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn stat_tile(ui: &mut egui::Ui, width: f32, title: &str, value: &str, note: &str) {
+    let inner_w = (width - 24.0).max(90.0);
+    egui::Frame::none()
+        .fill(c_window())
+        .stroke(egui::Stroke::new(1.0_f32, c_border()))
+        .rounding(egui::Rounding::same(14.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.set_min_height(54.0);
+                ui.label(egui::RichText::new(title).color(c_muted()).size(11.5));
+                ui.add_space(1.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(value)
+                            .color(c_text())
+                            .size(18.0)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(1.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(note).color(c_muted()).size(10.5))
+                        .truncate(),
+                );
+            });
+        });
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str, color: Option<egui::Color32>) {
+    ui.label(egui::RichText::new(label).color(c_muted()).size(12.0));
+    let mut text = egui::RichText::new(value).size(12.5);
+    text = match color {
+        Some(color) => text.color(color),
+        None => text.color(c_text()),
+    };
+    let resp = ui.add(egui::Label::new(text).wrap());
+    if value.chars().count() > 56 {
+        resp.on_hover_text(value);
+    }
+    ui.end_row();
+}
+
+fn draw_index_progress(app: &App, ui: &mut egui::Ui) {
+    let (fraction, text) = match app.progress.as_ref() {
+        Some(p) => match p.fraction() {
+            Some(f) => {
+                let mut text = format!(
+                    "{} из {} файлов ({}%)",
+                    p.done(),
+                    p.total(),
+                    (f * 100.0).round() as u32
+                );
+                let reused = p.reused();
+                if reused > 0 {
+                    text.push_str(&format!(" · переиспользовано {reused}"));
+                }
+                (f, text)
+            }
+            None => (
+                0.0,
+                match p.discovered() {
+                    0 => "обход папок…".to_string(),
+                    n => format!("обход папок… найдено {n} файлов"),
+                },
+            ),
+        },
+        None => (0.0, "подготовка…".to_string()),
+    };
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .show_percentage()
+            .text(text),
+    );
+}
+
+fn roots_card(counts: &[(String, usize)], ui: &mut egui::Ui) {
+    if counts.is_empty() {
+        ui.label(
+            egui::RichText::new("Папки не заданы. Добавьте их в настройках.")
+                .color(c_muted())
+                .size(12.5),
+        );
+        return;
+    }
+    egui::Frame::none()
+        .fill(c_window())
+        .stroke(egui::Stroke::new(1.0_f32, c_border()))
+        .rounding(egui::Rounding::same(14.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (idx, (root, count)) in counts.iter().enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    let path_w = (ui.available_width() - 150.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(path_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(root)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(c_text()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(root);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if *count == 0 {
+                            ui.label(
+                                egui::RichText::new("нет в индексе")
+                                    .color(c_muted())
+                                    .size(11.5),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!("{} документов", format_count(*count)))
+                                    .color(c_green())
+                                    .size(11.5),
+                            );
+                        }
+                    });
+                });
+            }
+        });
+}
+
+impl App {
+    /// Встроенная сводка об индексе (карточки + состояние/движок/версия).
+    fn index_summary_ui(&self, ui: &mut egui::Ui, detailed: bool) {
+        let index_dir = storage::index_dir();
+        let stats = storage::stats(&index_dir).ok().flatten();
+        let present = stats.as_ref().is_some_and(|s| s.index_present);
+        let docs = stats
+            .as_ref()
+            .filter(|_| present)
+            .map(|s| s.documents)
+            .unwrap_or(0);
+        let bytes = stats
+            .as_ref()
+            .filter(|_| present)
+            .map(|s| s.bytes)
+            .unwrap_or(0);
+        let saved_at = stats
+            .as_ref()
+            .filter(|_| present)
+            .map(|s| s.saved_at_ms)
+            .unwrap_or(0);
+
+        let size_text = if present && bytes > 0 {
+            human_size(bytes)
+        } else {
+            "—".to_string()
+        };
+        let date_text = if present && saved_at > 0 {
+            format_date_ms(saved_at)
+        } else {
+            "—".to_string()
+        };
+        let age_text = if present && saved_at > 0 {
+            human_age(saved_at)
+        } else {
+            "нет данных".to_string()
+        };
+        let docs_note = if present {
+            "в индексе"
+        } else {
+            "индекс не найден"
+        };
+
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let width = ((ui.available_width() - 16.0) / 3.0).max(140.0);
+        ui.horizontal(|ui| {
+            stat_tile(ui, width, "Документов", &format_count(docs), docs_note);
+            stat_tile(ui, width, "Размер индекса", &size_text, "на диске");
+            stat_tile(ui, width, "Обновлён", &date_text, &age_text);
+        });
+        ui.add_space(8.0);
+
+        let (state, state_color) = if self.indexing {
+            ("Идёт индексация", c_accent())
+        } else if self.loading {
+            ("Индекс загружается", c_accent())
+        } else if self.index_error {
+            ("Ошибка загрузки индекса", c_pdf())
+        } else if present {
+            ("Готов к поиску", c_green())
+        } else {
+            ("Индекс не найден", c_muted())
+        };
+        let engine = if poiskovik::search::tantivy_engine::enabled() {
+            "Tantivy (дисковый)"
+        } else {
+            "Локальный (legacy)"
+        };
+        egui::Frame::none()
+            .fill(c_window())
+            .stroke(egui::Stroke::new(1.0_f32, c_border()))
+            .rounding(egui::Rounding::same(14.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Grid::new(("index_info_grid", detailed))
+                    .num_columns(2)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        info_row(ui, "Состояние", state, Some(state_color));
+                        info_row(ui, "Движок", engine, None);
+                        info_row(ui, "Версия", APP_VERSION, None);
+                        if detailed {
+                            let schema = stats
+                                .as_ref()
+                                .filter(|_| present)
+                                .map(|s| format!("v{}", s.schema))
+                                .unwrap_or_else(|| "—".to_string());
+                            info_row(ui, "Схема индекса", &schema, None);
+                            info_row(
+                                ui,
+                                "Каталог индекса",
+                                &index_dir.display().to_string(),
+                                None,
+                            );
+                        }
+                    });
+            });
+    }
+
+    /// Сведения об индексе внутри окна настроек.
+    fn settings_index_info_ui(&mut self, ui: &mut egui::Ui) {
+        self.index_summary_ui(ui, false);
+        ui.add_space(6.0);
+        if self.indexing {
+            draw_index_progress(self, ui);
+        } else if let Some(pending) = self.pending_roots.as_ref().filter(|v| !v.is_empty()) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Отложена индексация {} папк(и) до простоя.",
+                    pending.len()
+                ))
+                .color(c_muted())
+                .size(12.0),
+            );
+        }
+    }
+
+    /// Окно настроек: системные параметры, папки поиска и сведения об индексе.
+    pub(super) fn draw_settings_panel(&mut self, ctx: &egui::Context) {
+        let index_dir = storage::index_dir();
+        show_styled_panel(ctx, "settings", |ui| {
+            ui.set_min_height(ui.available_height());
+            let (back, hide) = panel_header(ui, "Вернуться к поиску");
+            if back {
+                self.show_settings = false;
+                self.edit_roots = false;
+            }
+            if hide {
+                self.close_window(ctx);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Настройки")
+                    .size(20.0)
+                    .strong()
+                    .color(c_text()),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("settings_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // ==== Системные ====
+                    settings_section(ui, "Системные");
+                    let autostart = ui
+                        .checkbox(
+                            &mut self.autostart,
+                            "Запускать при входе в Windows (автозапуск)",
+                        )
+                        .on_hover_text(
+                            "Автоматически запускать Поисковик после входа в систему",
+                        );
+                    if autostart.changed() {
+                        match poiskovik::autostart::set_enabled(self.autostart) {
+                            Ok(()) => {
+                                let mut settings = storage::load_settings(&index_dir);
+                                settings.autostart = self.autostart;
+                                let _ = storage::save_settings(&index_dir, &settings);
+                                self.status = if self.autostart {
+                                    "Автозапуск при входе в Windows включён".to_string()
+                                } else {
+                                    "Автозапуск при входе в Windows выключен".to_string()
+                                };
+                            }
+                            Err(e) => {
+                                self.autostart = !self.autostart;
+                                self.status =
+                                    format!("Не удалось изменить автозапуск: {e}");
+                            }
+                        }
+                    }
+                    let prevent_sleep = ui
+                        .checkbox(
+                            &mut self.prevent_sleep,
+                            "Не переходить в спящий режим до окончания индексации",
+                        )
+                        .on_hover_text(
+                            "Система не уйдёт в сон, пока идёт индексация; экран может гаснуть",
+                        );
+                    if prevent_sleep.changed() {
+                        let mut settings = storage::load_settings(&index_dir);
+                        settings.prevent_sleep = self.prevent_sleep;
+                        let _ = storage::save_settings(&index_dir, &settings);
+                        self.sync_sleep_guard();
+                    }
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        draw_theme_at(ui.painter(), rect.center(), self.dark);
+                        let mut dark = self.dark;
+                        if ui.checkbox(&mut dark, "Тёмная тема").changed() {
+                            self.set_theme(ctx, dark);
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+
+                    // ==== Настройки поиска ====
+                    settings_section(ui, "Настройки поиска");
+                    ui.label(
+                        egui::RichText::new(
+                            "Папки для индексирования. Добавьте их кнопкой или впишите по одной в строке:",
+                        )
+                        .color(c_muted())
+                        .size(12.5),
+                    );
+                    ui.add_space(4.0);
+
+                    // Список выбранных папок с удалением и статусом индекса.
+                    let roots = parse_roots(&self.settings_text);
+                    let counts = self.folder_counts();
+                    if roots.is_empty() {
+                        ui.label(egui::RichText::new("Пока ни одной папки.").weak());
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .id_salt("roots_list")
+                            .show(ui, |ui| {
+                                for (root, count) in &counts {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button("X")
+                                            .on_hover_text("Убрать папку")
+                                            .clicked()
+                                        {
+                                            let mut kept: Vec<String> = Vec::new();
+                                            let mut removed = false;
+                                            for line in self.settings_text.lines() {
+                                                let parsed = parse_roots(line);
+                                                let same = parsed
+                                                    .first()
+                                                    .is_some_and(|p| p.eq_ignore_ascii_case(root));
+                                                if same && !removed {
+                                                    removed = true;
+                                                    continue;
+                                                }
+                                                kept.push(line.to_string());
+                                            }
+                                            self.settings_text = kept.join("\n");
+                                        }
+                                        let max_w = (ui.available_width() - 130.0).max(120.0);
+                                        ui.add_sized(
+                                            [max_w, 18.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(root).monospace(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(root);
+                                        if *count == 0 {
+                                            ui.label(
+                                                egui::RichText::new("нет в индексе").weak(),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{count} документов"
+                                                ))
+                                                .color(c_green()),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui.button("+ Добавить папку…").clicked()
+                            && let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Папка для индексирования")
+                                .pick_folder()
+                        {
+                            let path = storage::normalize_root_path(
+                                &folder.display().to_string(),
+                            );
+                            let already = path.is_empty()
+                                || roots.iter().any(|r| storage::root_covers(r, &path));
+                            if !already {
+                                if !self.settings_text.trim().is_empty() {
+                                    self.settings_text.push('\n');
+                                }
+                                self.settings_text.push_str(&path);
+                            } else {
+                                self.status =
+                                    "Папка уже добавлена или входит в уже добавленную".to_string();
+                            }
+                        }
+                        if ui.button("Изменить список").clicked() {
+                            self.edit_roots = !self.edit_roots;
+                        }
+                    });
+
+                    if self.edit_roots {
+                        egui::ScrollArea::vertical()
+                            .max_height(140.0)
+                            .id_salt("roots_edit")
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.settings_text)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(8)
+                                        .code_editor(),
+                                );
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut self.auto_index,
+                        "Обновлять индекс при простое компьютера (≥ 10 минут)",
+                    );
+                    let advanced = ui
+                        .checkbox(
+                            &mut self.advanced_query,
+                            "Расширенный запрос: И, ИЛИ, НЕ, кавычки, операторы",
+                        )
+                        .on_hover_text(
+                            "Например: смета И (ГИП ИЛИ СП) -черновик · \
+                             filetype:dwg intitle:\"план 1\" · \
+                             \"кино\" AROUND(3) \"Москва\" · «нестрогая фраза»",
+                        );
+                    if advanced.changed() {
+                        let mut settings = storage::load_settings(&index_dir);
+                        settings.advanced_query = self.advanced_query;
+                        let _ = storage::save_settings(&index_dir, &settings);
+                        self.run_search();
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    settings_section(ui, "Сведения об индексе");
+                    self.settings_index_info_ui(ui);
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    // Прогресс индексации: проценты и счётчики файлов.
+                    if self.indexing {
+                        ui.label("Индексация:");
+                        draw_index_progress(self, ui);
+                    }
+                    ui.horizontal(|ui| {
+                        if self.indexing {
+                            ui.add(egui::Button::new("Индексация…"));
+                        } else {
+                            if ui.button("Сохранить и проиндексировать").clicked() {
+                                let roots: Vec<String> = parse_roots(&self.settings_text);
+                                let mut settings = storage::load_settings(&index_dir);
+                                settings.roots = roots.clone();
+                                settings.auto_index = self.auto_index;
+                                settings.advanced_query = self.advanced_query;
+                                settings.prevent_sleep = self.prevent_sleep;
+                                settings.autostart = self.autostart;
+                                if let Err(e) = storage::save_settings(&index_dir, &settings) {
+                                    self.status =
+                                        format!("Не удалось сохранить настройки: {e}");
+                                    return;
+                                }
+                                self.restart_watcher();
+                                if roots.is_empty() {
+                                    self.status =
+                                        "Папки не заданы — индексировать нечего.".to_string();
+                                    return;
+                                }
+                                self.request_index(roots);
+                            }
+                            if ui
+                                .button("▶ Проиндексировать сейчас")
+                                .on_hover_text("Запустить сразу, не дожидаясь простоя")
+                                .clicked()
+                            {
+                                let roots: Vec<String> = parse_roots(&self.settings_text);
+                                let mut settings = storage::load_settings(&index_dir);
+                                settings.roots = roots.clone();
+                                settings.auto_index = self.auto_index;
+                                settings.advanced_query = self.advanced_query;
+                                settings.prevent_sleep = self.prevent_sleep;
+                                settings.autostart = self.autostart;
+                                if let Err(e) = storage::save_settings(&index_dir, &settings) {
+                                    self.status =
+                                        format!("Не удалось сохранить настройки: {e}");
+                                    return;
+                                }
+                                self.force_index();
+                            }
+                        }
+                        if self.indexing {
+                            if ui.button("Остановить индексацию").clicked() {
+                                self.user_cancel_index();
+                            }
+                        } else if ui.button("Отмена").clicked() {
+                            self.show_settings = false;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Подробнее об индексе").clicked() {
+                        self.show_settings = false;
+                        self.edit_roots = false;
+                        self.show_info = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.status).color(c_muted()).size(12.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Поисковик {APP_VERSION}"))
+                            .color(c_muted())
+                            .size(11.0),
+                    );
+                    if let Some(upd) = self.update.clone() {
+                        let label = if self.update_downloading {
+                            format!("Загрузка обновления {}…", upd.version)
+                        } else {
+                            format!("Скачать обновление {}", upd.version)
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.update_downloading,
+                                egui::Button::new(label),
+                            )
+                            .on_hover_text(
+                                "Скачать и установить обновление (программа перезапустится)",
+                            )
+                            .clicked()
+                        {
+                            self.start_update(ctx);
+                        }
+                        if ui
+                            .small_button("Страница релиза")
+                            .on_hover_text(&upd.url)
+                            .clicked()
+                        {
+                            open_url(&upd.url);
+                        }
+                    }
+                });
+        });
+    }
+
+    /// Панель «Индекс» с главного экрана — в том же стиле, что и основное окно.
+    pub(super) fn draw_index_info_panel(&mut self, ctx: &egui::Context) {
+        show_styled_panel(ctx, "index-info", |ui| {
+            ui.set_min_height(ui.available_height());
+            let (back, hide) = panel_header(ui, "Вернуться к поиску");
+            if back {
+                self.show_info = false;
+            }
+            if hide {
+                self.close_window(ctx);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Индекс")
+                    .size(20.0)
+                    .strong()
+                    .color(c_text()),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("index_info_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.index_summary_ui(ui, true);
+                    if self.indexing {
+                        ui.add_space(6.0);
+                        draw_index_progress(self, ui);
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    settings_section(ui, "Папки в индексе");
+                    let counts = self.folder_counts();
+                    roots_card(&counts, ui);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if pill_button(ui, "Открыть результаты в браузере").clicked()
+                        {
+                            self.open_in_browser();
+                        }
+                        if pill_button(ui, "Настройки папок").clicked() {
+                            self.show_info = false;
+                            self.open_settings();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.status)
+                                .color(c_muted())
+                                .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Поисковик {APP_VERSION}"))
+                            .color(c_muted())
+                            .size(11.0),
+                    );
+                });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_counts_are_grouped() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1\u{2009}000");
+        assert_eq!(format_count(1_032_691), "1\u{2009}032\u{2009}691");
+    }
+}

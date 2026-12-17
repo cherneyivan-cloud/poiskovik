@@ -180,6 +180,23 @@ pub(super) fn menu_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Векторная кнопка закрытия/скрытия в трей: «✕» в системном шрифте
+/// отображался квадратом (тофу), поэтому рисуем две линии сами.
+pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(8.0), c_hover());
+    }
+    let c = rect.center();
+    let s = 4.6;
+    let stroke = egui::Stroke::new(1.45_f32, if resp.hovered() { c_text() } else { c_muted() });
+    let p = ui.painter();
+    p.line_segment([c + egui::vec2(-s, -s), c + egui::vec2(s, s)], stroke);
+    p.line_segment([c + egui::vec2(-s, s), c + egui::vec2(s, -s)], stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Кнопка-фильтр (чип): активная — нежно-голубая #EFF6FF с текстом #1E40AF,
 /// нейтральные — белые с мягкой обводкой; скругление 10px.
 pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {

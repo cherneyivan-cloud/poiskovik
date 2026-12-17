@@ -36,6 +36,8 @@ mod app_impl;
 mod blocking_hook;
 #[path = "gui/palette.rs"]
 mod palette;
+#[path = "gui/panels.rs"]
+mod panels;
 #[path = "gui/platform.rs"]
 mod platform;
 #[cfg(test)]
@@ -683,7 +685,7 @@ impl App {
 
     /// Клавиатура палитры: Esc — скрыть, ↑/↓ — выбор, Enter — открыть.
     fn handle_palette_keys(&mut self, ctx: &egui::Context) {
-        if self.show_settings {
+        if self.show_settings || self.show_info {
             return;
         }
         let (up, down, enter) = ctx.input(|i| {
@@ -1085,6 +1087,7 @@ impl App {
     fn open_settings(&mut self) {
         let settings = storage::load_settings(&storage::index_dir());
         self.settings_text = storage::dedupe_roots(&settings.roots).join("\n");
+        self.show_info = false;
         self.show_settings = true;
     }
 
