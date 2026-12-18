@@ -246,21 +246,50 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Index { paths, full } => {
             // Без аргументов — корни из настроек (или legacy roots.json), а если их нет
             // совсем — диск системы и папка пользователя (как первичная настройка GDS).
-            let paths = if paths.is_empty() {
-                storage::indexing_roots(&dir)
+            let had_explicit = !paths.is_empty();
+            let stored = storage::load_settings(&dir);
+            let legacy_roots = storage::dedupe_roots(&storage::load_roots(&dir));
+            let configured =
+                !storage::dedupe_roots(&stored.roots).is_empty() || !legacy_roots.is_empty();
+            let disabled = storage::dedupe_roots(&stored.disabled_roots);
+            // Корни, которые сохраняем в настройках (включая выключенные из обновления).
+            let requested_roots = if had_explicit {
+                storage::dedupe_roots(&paths)
+            } else if !storage::dedupe_roots(&stored.roots).is_empty() {
+                storage::dedupe_roots(&stored.roots)
             } else {
-                paths
+                legacy_roots
+            };
+            let paths = if paths.is_empty() {
+                storage::active_roots(&requested_roots, &disabled)
+            } else {
+                storage::active_roots(&paths, &disabled)
             };
             let mut paths = storage::dedupe_roots(&paths);
+            let mut saved_roots = requested_roots;
             if paths.is_empty() {
-                paths = storage::default_index_roots();
+                if had_explicit || configured {
+                    println!(
+                        "Нет активных папок: все выключены из обновления (включите папку в настройках)."
+                    );
+                    return Ok(());
+                }
+                let defaults = storage::default_index_roots();
+                paths = storage::active_roots(&defaults, &disabled);
+                if !defaults.is_empty() && paths.is_empty() {
+                    println!(
+                        "Нет активных папок: все выключены из обновления (включите папку в настройках)."
+                    );
+                    return Ok(());
+                }
                 if !paths.is_empty() {
+                    saved_roots = defaults;
                     println!(
                         "Настройки не заданы — индексирую по умолчанию: {}",
-                        paths.join(", ")
+                        saved_roots.join(", ")
                     );
                     let mut settings = storage::load_settings(&dir);
-                    settings.roots = paths.clone();
+                    settings.roots = saved_roots.clone();
                     let _ = storage::save_settings(&dir, &settings);
                 }
             }
@@ -295,12 +324,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Сканирование {} каталог(ов)…", paths.len());
                 let progress = poiskovik::indexer::ScanProgress::default();
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let summary = poiskovik::indexer::streaming::index_folders_streaming(
-                    &dir, &paths, &progress, &cancel,
+                let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving(
+                    &dir, &paths, &disabled, &progress, &cancel,
                 )?;
-                storage::save_roots(&dir, &paths)?;
+                storage::save_roots(&dir, &saved_roots)?;
                 let mut settings = storage::load_settings(&dir);
-                settings.roots = paths.clone();
+                settings.roots = saved_roots.clone();
                 storage::save_settings(&dir, &settings)?;
                 println!("Файлов найдено:        {}", summary.files_found);
                 println!("Пропущено по типу:     {}", summary.skipped_by_extension);
@@ -351,7 +380,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             // Файловый скан заменяет только файловые документы: импортированные
             // веб-страницы, почта и закладки должны пережить переиндексацию.
-            let documents = storage::merge_scanned(report.documents, previous);
+            let preserved: Vec<Document> = if disabled.is_empty() {
+                Vec::new()
+            } else {
+                previous
+                    .iter()
+                    .filter(|doc| {
+                        disabled
+                            .iter()
+                            .any(|keep| storage::root_covers(keep, &doc.path))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let mut documents = storage::merge_scanned(report.documents, previous);
+            if !preserved.is_empty() {
+                let existing: std::collections::HashSet<String> =
+                    documents.iter().map(|d| d.path.clone()).collect();
+                documents.extend(
+                    preserved
+                        .into_iter()
+                        .filter(|d| !existing.contains(&d.path)),
+                );
+                for (id, doc) in documents.iter_mut().enumerate() {
+                    doc.id = id as u64;
+                }
+            }
             poiskovik::mem::debug("cli: после merge_scanned");
             // P2-5: полная переиндексация Tantivy начинается с чистого диска.
             if full && poiskovik::search::tantivy_engine::enabled() {
@@ -359,9 +413,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             storage::save(&dir, &documents)?;
             poiskovik::mem::debug("cli: после save(index.bin)");
-            storage::save_roots(&dir, &paths)?;
+            storage::save_roots(&dir, &saved_roots)?;
             let mut settings = storage::load_settings(&dir);
-            settings.roots = paths.clone();
+            settings.roots = saved_roots.clone();
             storage::save_settings(&dir, &settings)?;
             println!("Файлов найдено:        {}", report.files_found);
             println!("Пропущено по типу:     {}", report.skipped_by_extension);

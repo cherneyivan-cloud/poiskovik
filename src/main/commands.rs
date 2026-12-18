@@ -593,11 +593,17 @@ pub(super) fn run_watch(
     use notify::Watcher;
 
     let normalized = storage::dedupe_roots(paths);
-    let paths = normalized.as_slice();
-    if paths.is_empty() {
+    if normalized.is_empty() {
         println!("poiskovik-cli watch: укажите каталоги для слежения.");
         return Ok(());
     }
+    let disabled = storage::dedupe_roots(&storage::load_settings(dir).disabled_roots);
+    let active = storage::active_roots(&normalized, &disabled);
+    if active.is_empty() {
+        println!("poiskovik-cli watch: все указанные каталоги выключены из обновления.");
+        return Ok(());
+    }
+    let paths = active.as_slice();
     if poiskovik::search::tantivy_engine::enabled() {
         return run_watch_streaming(paths, dir, debounce);
     }
@@ -726,8 +732,11 @@ pub(super) fn run_watch_streaming(
 
     let progress = poiskovik::indexer::ScanProgress::default();
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let summary =
-        poiskovik::indexer::streaming::index_folders_streaming(dir, paths, &progress, &cancel)?;
+    let disabled = storage::dedupe_roots(&storage::load_settings(dir).disabled_roots);
+    let active = storage::active_roots(paths, &disabled);
+    let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving(
+        dir, &active, &disabled, &progress, &cancel,
+    )?;
     // Корни сохраняем, как и обычный index: сервер/поиск знают настройки.
     storage::save_roots(dir, paths)?;
     let mut settings = storage::load_settings(dir);
@@ -736,12 +745,12 @@ pub(super) fn run_watch_streaming(
     println!("Начальный индекс: {} документов", summary.documents);
 
     let mut worker =
-        poiskovik::indexer::incremental::IncrementalWorker::new(dir.to_path_buf(), paths.to_vec());
+        poiskovik::indexer::incremental::IncrementalWorker::new(dir.to_path_buf(), active.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
     })?;
-    for root in paths {
+    for root in &active {
         watcher.watch(std::path::Path::new(root), notify::RecursiveMode::Recursive)?;
     }
     println!("Слежение за изменениями (Ctrl+C для выхода)…");
@@ -770,8 +779,8 @@ pub(super) fn run_watch_streaming(
                 if last_full.elapsed() > FULL_SYNC {
                     let progress = poiskovik::indexer::ScanProgress::default();
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    match poiskovik::indexer::streaming::index_folders_streaming(
-                        dir, paths, &progress, &cancel,
+                    match poiskovik::indexer::streaming::index_folders_streaming_preserving(
+                        dir, &active, &disabled, &progress, &cancel,
                     ) {
                         Ok(sum) => println!(
                             "watch: полная сверка индекса — {} документов",

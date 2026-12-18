@@ -57,6 +57,11 @@ impl eframe::App for App {
             self.idle_checked = Some(std::time::Instant::now());
             self.check_idle_auto_index();
         }
+        // Без постоянного фонового таймера: просыпаемся раз в 30 с только если
+        // реально ждём простоя для автоиндексации/отложенного задания.
+        if !self.indexing && (self.auto_index || self.pending_roots.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        }
 
         self.handle_palette_keys(ctx);
         // Debounce ввода: поиск не на каждое нажатие, а через 180 мс тишины.

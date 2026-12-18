@@ -528,6 +528,7 @@ fn settings_roundtrip_and_roots_precedence() {
         advanced_query: true,
         prevent_sleep: true,
         autostart: true,
+        disabled_roots: Vec::new(),
     };
     save_settings(&dir, &settings).unwrap();
     assert_eq!(load_settings(&dir), settings);
@@ -535,6 +536,19 @@ fn settings_roundtrip_and_roots_precedence() {
     // Настройки имеют приоритет над legacy `roots.json`.
     save_roots(&dir, &["C:\\legacy".to_string()]).unwrap();
     assert_eq!(indexing_roots(&dir), settings.roots);
+
+    // Выключенная из обновления папка не входит в активные корни, но остаётся
+    // в списке настроек (документы из неё сохраняются в поиске).
+    let mut with_disabled = settings.clone();
+    with_disabled.disabled_roots = vec!["C:\\b".into()];
+    save_settings(&dir, &with_disabled).unwrap();
+    assert_eq!(indexing_roots(&dir), vec!["C:\\a".to_string()]);
+    assert!(root_is_disabled(&with_disabled.disabled_roots, "C:\\b"));
+    assert!(root_is_disabled(
+        &with_disabled.disabled_roots,
+        "C:\\b\\sub"
+    ));
+    assert!(!root_is_disabled(&with_disabled.disabled_roots, "C:\\a"));
 
     // Без настроек используется legacy-список.
     let legacy = temp_dir("settings_legacy");

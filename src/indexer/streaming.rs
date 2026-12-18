@@ -102,13 +102,28 @@ pub fn index_folders_streaming(
     progress: &ScanProgress,
     cancel: &AtomicBool,
 ) -> Result<StreamIndexSummary, String> {
+    index_folders_streaming_preserving(dir, roots, &[], progress, cancel)
+}
+
+/// Как [`index_folders_streaming`], но документы из `preserve_roots` не удаляются
+/// при завершающем проходе и эти папки не обходятся: используется для
+/// выключенных из обновления папок (их индекс остаётся доступным поиску).
+pub fn index_folders_streaming_preserving(
+    dir: &Path,
+    roots: &[String],
+    preserve_roots: &[String],
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+) -> Result<StreamIndexSummary, String> {
     let _lock = storage::IndexLock::try_acquire(dir)
         .map_err(|e| format!("не удалось заблокировать индекс: {e}"))?
         .ok_or("индекс занят другим процессом (index/watch)")?;
 
     // Повторно предложенные/неканонически записанные корни не должны
-    // сканироваться и индексироваться дважды.
-    let normalized_roots = storage::dedupe_roots(roots);
+    // сканироваться и индексироваться дважды. Выключенные папки исключаем
+    // из обхода, но сохраняем уже проиндексированные документы.
+    let preserved = storage::dedupe_roots(preserve_roots);
+    let normalized_roots = storage::active_roots(roots, &preserved);
     let roots = normalized_roots.as_slice();
 
     // Метаданные прошлых проходов: миграция из старого манифеста Tantivy
@@ -133,7 +148,7 @@ pub fn index_folders_streaming(
 
     let mut crawl_skipped = 0u64;
     let mut crawl_capped = false;
-    let files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
+    let mut files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
         Some(files) => files,
         None => {
             let crawl = indexer::crawl_candidates(&config, progress, Some(cancel));
@@ -153,6 +168,16 @@ pub fn index_folders_streaming(
             crawl.files
         }
     };
+    // Если выключенная папка вложена в активный корень — не обновляем её файлы.
+    if !preserved.is_empty() {
+        files.retain(|p| {
+            let text = p.to_string_lossy();
+            !preserved
+                .iter()
+                .any(|keep| storage::root_covers(keep, &text))
+        });
+    }
+    let files = files;
     let total = files.len() as u64;
     progress.set_total_and_reset(total);
 
@@ -364,8 +389,15 @@ pub fn index_folders_streaming(
         if file_index < files.len() && files[file_index].as_path() == *path {
             continue;
         }
+        let path_text = path.to_string_lossy();
+        if preserved
+            .iter()
+            .any(|keep| storage::root_covers(keep, &path_text))
+        {
+            continue;
+        }
         let mut keep = false;
-        if let Some(container) = container_prefix_of(&path.to_string_lossy(), &containers)
+        if let Some(container) = container_prefix_of(&path_text, &containers)
             && active_file(Path::new(&container))
         {
             keep = if parsed_containers.contains(&container) {
@@ -389,7 +421,10 @@ pub fn index_folders_streaming(
     // Убираем записи контейнеров, которых больше нет среди активных файлов.
     let stale_containers: Vec<String> = containers
         .keys()
-        .filter(|c| !active_file(Path::new(c.as_str())))
+        .filter(|c| {
+            !preserved.iter().any(|keep| storage::root_covers(keep, c))
+                && !active_file(Path::new(c.as_str()))
+        })
         .cloned()
         .collect();
     for c in stale_containers {

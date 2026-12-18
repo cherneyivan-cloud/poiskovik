@@ -22,6 +22,8 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class GuiShot {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
@@ -35,6 +37,10 @@ public class GuiShot {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
 }
 "@
+
+# На масштабировании 125/150% без DPI-awareness GetWindowRect/CopyFromScreen
+# возвращают логические координаты и обрезают правую/нижнюю часть окна.
+[GuiShot]::SetProcessDPIAware() | Out-Null
 
 $idx = Join-Path $env:TEMP "gd_gui_shot_idx"
 if (Test-Path $idx) { [System.IO.Directory]::Delete($idx, $true) }
@@ -75,7 +81,13 @@ try {
     # Окно полупрозрачное (acrylic blur): снимаем композит с экрана, иначе PrintWindow
     # отдаёт прозрачные пиксели чёрным. Поднимаем окно поверх всех, не забирая фокус.
     $TOPMOST = [IntPtr](-1)
-    [GuiShot]::SetWindowPos($hwnd, $TOPMOST, 60, 60, 900, 600, 0x0040) | Out-Null
+    # Логический размер окна 900x600; при масштабе экрана 125/150% физический
+    # размер окна больше — SetWindowPos у DPI-aware процесса задаёт физ. пиксели.
+    $dpi = if ([GuiShot]::GetDpiForWindow($hwnd) -gt 0) { [GuiShot]::GetDpiForWindow($hwnd) } else { 96 }
+    $scale = $dpi / 96.0
+    $winW = [int]([Math]::Round(900 * $scale))
+    $winH = [int]([Math]::Round(600 * $scale))
+    [GuiShot]::SetWindowPos($hwnd, $TOPMOST, 60, 60, $winW, $winH, 0x0040) | Out-Null
     Start-Sleep -Seconds 3
 
     $r = New-Object GuiShot+RECT
@@ -94,8 +106,16 @@ try {
     $bmp.Dispose()
     $g.Dispose()
     $target = Join-Path $root $Out
-    $final.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
-    $size = "$($final.Width) x $($final.Height)"
+    # Документация использует кадры 900x600 независимо от масштаба экрана.
+    $outBmp = New-Object System.Drawing.Bitmap 900, 600
+    $outG = [System.Drawing.Graphics]::FromImage($outBmp)
+    $outG.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $outG.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $outG.DrawImage($final, 0, 0, 900, 600)
+    $outBmp.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
+    $size = "$($outBmp.Width) x $($outBmp.Height)"
+    $outG.Dispose()
+    $outBmp.Dispose()
     $final.Dispose()
     "saved $target ($size)"
 }

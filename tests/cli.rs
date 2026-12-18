@@ -286,3 +286,86 @@ fn autostart_status_works() {
     assert!(ok, "stderr: {err}");
     assert!(out.contains("Автозапуск"), "вывод: {out}");
 }
+
+#[test]
+fn disabled_root_is_not_rescanned_and_docs_are_kept() {
+    let index = temp_index_dir("disabled_index");
+    let a_base = temp_index_dir("disabled_a");
+    let b_base = temp_index_dir("disabled_b");
+    let a = a_base.join("docs_a");
+    let b = b_base.join("docs_b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("keep.txt"), "zebraactive").unwrap();
+    std::fs::write(b.join("old.txt"), "penguinkeep").unwrap();
+    let index_s = index.to_string_lossy().into_owned();
+    let a_s = a.to_string_lossy().into_owned();
+    let b_s = b.to_string_lossy().into_owned();
+
+    let (ok, _out, err) = run(&["--index-dir", &index_s, "index", &a_s, &b_s]);
+    assert!(ok, "первичная индексация: {err}");
+    let (ok, out, err) = run(&["--index-dir", &index_s, "search", "penguinkeep", "--json"]);
+    assert!(ok, "поиск до выключения: {err}");
+    assert!(out.contains("old.txt"), "вывод: {out}");
+
+    let mut settings = poiskovik::storage::load_settings(&index);
+    let b_root = settings
+        .roots
+        .iter()
+        .find(|r| poiskovik::storage::root_covers(r, &b_s))
+        .cloned()
+        .expect("корень B сохранён в настройках");
+    settings.disabled_roots = vec![b_root.clone()];
+    poiskovik::storage::save_settings(&index, &settings).unwrap();
+
+    // В выключенной папке файл меняется/добавляется, в активной — обновляется.
+    std::fs::remove_file(b.join("old.txt")).unwrap();
+    std::fs::write(b.join("new.txt"), "penguinnew").unwrap();
+    std::fs::write(a.join("keep.txt"), "zebraactiveupdated").unwrap();
+
+    let (ok, out, err) = run(&["--index-dir", &index_s, "index"]);
+    assert!(ok, "повторная индексация: {err}\n{out}");
+
+    let (ok, out, err) = run(&["--index-dir", &index_s, "search", "penguinkeep", "--json"]);
+    assert!(ok, "поиск старого документа: {err}");
+    assert!(
+        out.contains("old.txt"),
+        "документ выключенной папки сохранён: {out}"
+    );
+    let (ok, out, err) = run(&["--index-dir", &index_s, "search", "penguinnew", "--json"]);
+    assert!(ok, "поиск нового документа: {err}");
+    assert!(
+        !out.contains("new.txt"),
+        "выключенная папка не пересканируется: {out}"
+    );
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &index_s,
+        "search",
+        "zebraactiveupdated",
+        "--json",
+    ]);
+    assert!(ok, "поиск обновлённого документа: {err}");
+    assert!(out.contains("keep.txt"), "активная папка обновилась: {out}");
+
+    let after = poiskovik::storage::load_settings(&index);
+    assert!(
+        after.roots.iter().any(|r| r == &b_root),
+        "выключенный корень остаётся в настройках: {:?}",
+        after.roots
+    );
+
+    // Если выключены все папки, index не подменяет настройки папками по умолчанию.
+    let mut all_disabled = after.clone();
+    all_disabled.disabled_roots = all_disabled.roots.clone();
+    poiskovik::storage::save_settings(&index, &all_disabled).unwrap();
+    let (ok, out, err) = run(&["--index-dir", &index_s, "index"]);
+    assert!(ok, "индексация при всех выключенных: {err}");
+    assert!(out.contains("Нет активных папок"), "вывод: {out}");
+    let still = poiskovik::storage::load_settings(&index);
+    assert_eq!(still.roots, all_disabled.roots);
+
+    let _ = std::fs::remove_dir_all(&index);
+    let _ = std::fs::remove_dir_all(&a_base);
+    let _ = std::fs::remove_dir_all(&b_base);
+}

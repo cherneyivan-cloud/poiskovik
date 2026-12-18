@@ -392,6 +392,9 @@ pub fn save_docs_meta(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
 /// Считает документы по префиксам путей (корням) потоково по `docs_meta` —
 /// без загрузки всего списка путей в память (для счётчиков в настройках).
 pub fn count_meta_by_prefix(dir: &Path, prefixes: &[String]) -> Vec<usize> {
+    if prefixes.is_empty() {
+        return Vec::new();
+    }
     let norm: Vec<String> = prefixes
         .iter()
         .map(|p| {

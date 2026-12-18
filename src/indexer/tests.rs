@@ -619,3 +619,43 @@ fn empty_content_is_reparsed_on_incremental_scan() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn disabled_root_documents_are_preserved_on_streaming_rescan() {
+    let base = std::env::temp_dir().join(format!("poiskovik_disabled_root_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let a = base.join("a");
+    let b = base.join("b");
+    let index = base.join("index");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(a.join("a.txt"), "активный корень").unwrap();
+    fs::write(b.join("b.txt"), "выключенный корень").unwrap();
+    let roots = vec![a.display().to_string(), b.display().to_string()];
+    let preserved = vec![b.display().to_string()];
+    let progress = ScanProgress::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    streaming::index_folders_streaming(&index, &roots, &progress, &cancel).unwrap();
+    assert_eq!(crate::storage::load_docs_meta(&index).len(), 2);
+    // Удаляем файл из выключенной папки и пересканируем только активную:
+    // документ выключенной папки должен остаться в индексе.
+    fs::remove_file(b.join("b.txt")).unwrap();
+    streaming::index_folders_streaming_preserving(
+        &index,
+        &[a.display().to_string()],
+        &preserved,
+        &progress,
+        &cancel,
+    )
+    .unwrap();
+    let meta = crate::storage::load_docs_meta(&index);
+    assert_eq!(
+        meta.len(),
+        2,
+        "документ выключенной папки сохранён: {:?}",
+        meta.keys().collect::<Vec<_>>()
+    );
+    assert!(meta.contains_key(&a.join("a.txt").display().to_string()));
+    assert!(meta.contains_key(&b.join("b.txt").display().to_string()));
+    let _ = fs::remove_dir_all(&base);
+}

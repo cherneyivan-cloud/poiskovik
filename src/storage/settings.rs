@@ -35,6 +35,10 @@ pub struct Settings {
     /// Запускать приложение при входе в Windows (GUI/CLI autostart).
     #[serde(default = "default_true")]
     pub autostart: bool,
+    /// Папки, выключенные из автоматического обновления (поиск по уже
+    /// проиндексированным документам сохраняется).
+    #[serde(default)]
+    pub disabled_roots: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -50,8 +54,28 @@ impl Default for Settings {
             advanced_query: true,
             prevent_sleep: true,
             autostart: true,
+            disabled_roots: Vec::new(),
         }
     }
+}
+
+/// Папка выключена из обновления: совпадает с одним из `disabled_roots`
+/// или вложена в выключенную папку.
+pub fn root_is_disabled(disabled: &[String], root: &str) -> bool {
+    let disabled = dedupe_roots(disabled);
+    disabled.iter().any(|d| root_covers(d, root))
+}
+
+/// Активные (обновляемые) корни: настройки минус выключенные папки.
+///
+/// Документы выключенных папок остаются в индексе, но не пересканируются
+/// и не удаляются как пропавшие (см. `streaming::index_folders_streaming_preserving`).
+pub fn active_roots(roots: &[String], disabled: &[String]) -> Vec<String> {
+    let disabled = dedupe_roots(disabled);
+    dedupe_roots(roots)
+        .into_iter()
+        .filter(|root| !disabled.iter().any(|d| root_covers(d, root)))
+        .collect()
 }
 
 /// Время изменения `settings.json` (`None` — файла нет). Для кэша настроек в веб-сервере.
@@ -81,12 +105,13 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> io::Result<()> {
 }
 
 /// Каталоги для индексации: настройки → legacy `roots.json`.
+/// Выключенные из обновления папки (`Settings.disabled_roots`) не входят.
 pub fn indexing_roots(dir: &Path) -> Vec<String> {
     let settings = load_settings(dir);
     if !settings.roots.is_empty() {
-        return dedupe_roots(&settings.roots);
+        return active_roots(&settings.roots, &settings.disabled_roots);
     }
-    dedupe_roots(&load_roots(dir))
+    active_roots(&load_roots(dir), &settings.disabled_roots)
 }
 
 /// Корни локальных дисков (фиксированных и съёмных) без сетевых и CD-приводов.

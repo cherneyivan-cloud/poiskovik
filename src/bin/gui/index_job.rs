@@ -1,5 +1,6 @@
 //! Фоновая индексация для GUI: потоковый Tantivy-проход и legacy-ветка.
 
+use poiskovik::core::Document;
 use poiskovik::search::Index;
 use poiskovik::storage;
 
@@ -7,9 +8,20 @@ use poiskovik::storage;
 const SCAN_LIST_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Индексирует указанные папки (файловый скан + сохранение снимка индекса).
+#[cfg(test)]
 pub(super) fn index_folders(
     dir: &std::path::Path,
     roots: &[String],
+    progress: &poiskovik::indexer::ScanProgress,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    index_folders_preserving(dir, roots, &[], progress, cancel)
+}
+
+pub(super) fn index_folders_preserving(
+    dir: &std::path::Path,
+    roots: &[String],
+    preserve_roots: &[String],
     progress: &poiskovik::indexer::ScanProgress,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
@@ -17,8 +29,13 @@ pub(super) fn index_folders(
     // без накопления текстов миллионов документов (иначе на 5 млн файлов
     // процесс разрастался до десятков гигабайт и останавливался).
     if poiskovik::search::tantivy_engine::enabled() {
-        let summary =
-            poiskovik::indexer::streaming::index_folders_streaming(dir, roots, progress, cancel)?;
+        let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving(
+            dir,
+            roots,
+            preserve_roots,
+            progress,
+            cancel,
+        )?;
         return Ok(summary.message());
     }
     use poiskovik::indexer::{self, ScanConfig};
@@ -90,7 +107,33 @@ pub(super) fn index_folders(
             "Индексация приостановлена, в журнал добавлено {appended} документов · переиспользовано {reused}"
         ));
     }
-    let documents = storage::merge_scanned(report.documents, previous);
+    // Выключенные из обновления папки: оставляем их документы из прошлого индекса.
+    let preserved: Vec<Document> = if preserve_roots.is_empty() {
+        Vec::new()
+    } else {
+        previous
+            .iter()
+            .filter(|doc| {
+                preserve_roots
+                    .iter()
+                    .any(|keep| storage::root_covers(keep, &doc.path))
+            })
+            .cloned()
+            .collect()
+    };
+    let mut documents = storage::merge_scanned(report.documents, previous);
+    if !preserved.is_empty() {
+        let existing: std::collections::HashSet<String> =
+            documents.iter().map(|d| d.path.clone()).collect();
+        documents.extend(
+            preserved
+                .into_iter()
+                .filter(|d| !existing.contains(&d.path)),
+        );
+        for (id, doc) in documents.iter_mut().enumerate() {
+            doc.id = id as u64;
+        }
+    }
     poiskovik::mem::debug("gui: после merge");
     storage::save(dir, &documents).map_err(|e| format!("не удалось сохранить индекс: {e}"))?;
     poiskovik::mem::debug("gui: после save(index.bin)");

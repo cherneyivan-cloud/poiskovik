@@ -17,6 +17,19 @@ static STATE: OnceLock<Mutex<Detector>> = OnceLock::new();
 static OS_VISIBLE: AtomicBool = AtomicBool::new(true);
 /// После показа окна (трей/хоткей) нужно вернуть фокус в поле поиска.
 static FOCUS_PENDING: AtomicBool = AtomicBool::new(false);
+/// Контекст egui для пробуждения UI из хоткея/трея, когда окно скрыто.
+static REPAINT_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+/// Запоминает контекст для `request_repaint()` из системных событий.
+pub fn set_repaint_context(ctx: &eframe::egui::Context) {
+    let _ = REPAINT_CTX.set(ctx.clone());
+}
+
+fn wake_ui() {
+    if let Some(ctx) = REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
+}
 
 pub fn spawn() {
     let _ = STATE.set(Mutex::new(Detector::new()));
@@ -66,6 +79,7 @@ pub fn toggle_os_window() -> bool {
             SetForegroundWindow(hwnd);
         }
     }
+    wake_ui();
     visible
 }
 
@@ -84,6 +98,7 @@ pub fn force_show_window() -> bool {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
+    wake_ui();
     true
 }
 
@@ -111,6 +126,7 @@ pub fn hide_os_window() {
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
     }
+    wake_ui();
 }
 
 /// Дескриптор окна поиска: активное окно своего процесса, иначе — по заголовку.

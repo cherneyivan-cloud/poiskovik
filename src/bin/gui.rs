@@ -48,7 +48,9 @@ mod theme;
 #[path = "gui/widgets.rs"]
 mod widgets;
 
+#[cfg(test)]
 use index_job::index_folders;
+use index_job::index_folders_preserving;
 use platform::*;
 use theme::*;
 use watcher::WatcherHandle;
@@ -72,6 +74,17 @@ enum Job {
     Status(String),
     /// Индекс загружен в фоне: окно не ждёт чтения гигабайтов `index.bin`.
     Loaded(Box<IndexState>),
+    /// Индекс перечитан в фоне (после индексации/вотчера/меню), UI не блокируется.
+    Reloaded {
+        state: Box<IndexState>,
+        status: Option<String>,
+    },
+    /// Фоновый подсчёт документов по папкам для окна настроек/индекса.
+    FolderCounts {
+        roots: Vec<String>,
+        counts: Vec<usize>,
+        rev: u64,
+    },
     /// Результат фонового поиска (применяется, только если поколение актуально).
     Searched {
         generation: u64,
@@ -137,6 +150,8 @@ struct TraySetup {
     menu_reload: Option<tray_icon::menu::MenuId>,
     menu_settings: Option<tray_icon::menu::MenuId>,
     menu_quit: Option<tray_icon::menu::MenuId>,
+    tray_rx: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
+    menu_rx: std::sync::mpsc::Receiver<tray_icon::menu::MenuEvent>,
 }
 
 struct App {
@@ -160,8 +175,17 @@ struct App {
     index_error: bool,
     /// Индекс ещё читается с диска в фоне (окно уже показано).
     loading: bool,
-    /// Кэш «папка → документов» (пересчитывается при смене списка папок).
+    /// Пока идёт фоновое чтение индекса, пришёл ещё один запрос перечитать:
+    /// выполним его следом (последний статус сохраняем).
+    reload_pending: Option<Option<String>>,
+    /// Кэш «папка → документов» (считается в фоне, UI не блокируется).
     counts_cache: Option<Vec<(String, usize)>>,
+    /// Идёт ли фоновый подсчёт и для каких корней.
+    counts_pending: Option<Vec<String>>,
+    /// Поколение запроса счётчиков: устаревшие результаты отбрасываются.
+    counts_rev: u64,
+    /// Папки, выключенные из обновления (поиск по старым документам остаётся).
+    disabled_roots: Vec<String>,
     status: String,
     /// Панель настроек открыта.
     show_settings: bool,
@@ -245,6 +269,8 @@ struct App {
     menu_reload: Option<tray_icon::menu::MenuId>,
     menu_settings: Option<tray_icon::menu::MenuId>,
     menu_quit: Option<tray_icon::menu::MenuId>,
+    tray_rx: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
+    menu_rx: std::sync::mpsc::Receiver<tray_icon::menu::MenuEvent>,
 }
 
 /// Начать перемещение окна при перетаскивании шапки или фона.
@@ -267,15 +293,6 @@ impl App {
         auto_start: bool,
     ) -> Self {
         install_fonts(&cc.egui_ctx);
-        // Держим цикл обновлений живым, даже когда окно скрыто (иначе сигнал хоткея
-        // не будет обработан и окно не вернуть).
-        let ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || {
-            loop {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-        });
         let setup = setup_hotkeys_and_tray(cc);
         let (job_tx, job_rx) = std::sync::mpsc::channel();
         let settings = storage::load_settings(&storage::index_dir());
@@ -295,7 +312,11 @@ impl App {
             hits_total: 0,
             index_error: false,
             loading: true,
+            reload_pending: None,
             counts_cache: None,
+            counts_pending: None,
+            counts_rev: 0,
+            disabled_roots: storage::dedupe_roots(&settings.disabled_roots),
             status: String::new(),
             show_settings,
             dark: settings.dark_theme,
@@ -343,13 +364,17 @@ impl App {
             menu_reload: setup.menu_reload,
             menu_settings: setup.menu_settings,
             menu_quit: setup.menu_quit,
+            tray_rx: setup.tray_rx,
+            menu_rx: setup.menu_rx,
         };
         // Индекс читаем в фоне: первый кадр окна не должен ждать гигабайты index.bin.
         let load_dir = storage::index_dir();
         let load_tx = app.job_tx.clone();
+        let load_ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || {
             let state = load_index_state(&load_dir);
             let _ = load_tx.send(Job::Loaded(Box::new(state)));
+            load_ctx.request_repaint();
         });
         // Проверка обновлений при запуске — в фоне, чтобы не задерживать окно;
         // ошибки сети/API молча игнорируются.
@@ -388,7 +413,15 @@ impl App {
     fn request_index(&mut self, roots: Vec<String>) {
         self.show_settings = false;
         self.forced = false;
-        self.pending_roots = Some(roots);
+        let disabled = storage::dedupe_roots(&self.disabled_roots);
+        let active = storage::active_roots(&roots, &disabled);
+        if active.is_empty() {
+            self.pending_roots = None;
+            self.status =
+                "Все папки выключены из обновления — включите папку в настройках.".to_string();
+            return;
+        }
+        self.pending_roots = Some(active);
         match idle_seconds() {
             Some(idle) if idle >= idle_threshold_secs() => {
                 if let Some(roots) = self.pending_roots.take() {
@@ -413,7 +446,14 @@ impl App {
             return;
         }
         let index_dir = storage::index_dir();
-        let roots = storage::load_settings(&index_dir).roots;
+        let settings = storage::load_settings(&index_dir);
+        // Глобальный выключатель обновлений: снятая галочка останавливает и
+        // автоиндексацию по простою, и слежение за изменениями папок.
+        if !settings.auto_index {
+            return;
+        }
+        // Следим только за включёнными папками: выключенные не обновляются.
+        let roots = storage::active_roots(&settings.roots, &settings.disabled_roots);
         if roots.is_empty() {
             return;
         }
@@ -428,6 +468,16 @@ impl App {
     /// Запускает фоновую индексацию указанных папок с прогрессом.
     fn begin_index(&mut self, roots: Vec<String>) {
         let index_dir = storage::index_dir();
+        let settings = storage::load_settings(&index_dir);
+        let disabled = storage::dedupe_roots(&settings.disabled_roots);
+        let active = storage::active_roots(&roots, &disabled);
+        if active.is_empty() {
+            self.pending_roots = None;
+            self.indexing = false;
+            self.status =
+                "Все папки выключены из обновления — включите папку в настройках.".to_string();
+            return;
+        }
         // Полный проход сам обновит индекс — вотчер на это время останавливаем.
         self.watcher = None;
         self.show_settings = false;
@@ -441,11 +491,12 @@ impl App {
         self.cancel = Some(std::sync::Arc::clone(&cancel));
         self.status = "Индексация: подготовка…".to_string();
         let tx = self.job_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             // Паника в фоновом потоке не должна оставлять GUI в вечном состоянии
             // «Индексация…»: результат (включая ошибку) отправляется всегда.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                index_folders(&index_dir, &roots, &progress, &cancel)
+                index_folders_preserving(&index_dir, &active, &disabled, &progress, &cancel)
             }));
             let msg = match result {
                 Ok(Ok(msg)) => msg,
@@ -453,6 +504,7 @@ impl App {
                 Err(_) => "Индексация прервана: внутренняя ошибка".to_string(),
             };
             let _ = tx.send(Job::Indexed(msg));
+            egui_ctx.request_repaint();
         });
     }
 
@@ -461,9 +513,15 @@ impl App {
         if self.indexing {
             return;
         }
-        let roots = storage::load_settings(&storage::index_dir()).roots;
-        if roots.is_empty() {
+        let settings = storage::load_settings(&storage::index_dir());
+        if settings.roots.is_empty() {
             self.status = "Папки не заданы — индексировать нечего.".to_string();
+            return;
+        }
+        let roots = storage::active_roots(&settings.roots, &settings.disabled_roots);
+        if roots.is_empty() {
+            self.status =
+                "Все папки выключены из обновления — включите папку в настройках.".to_string();
             return;
         }
         self.pending_roots = None;
@@ -498,12 +556,14 @@ impl App {
         self.status = "Открываю в браузере…".to_string();
         let query = self.query.clone();
         let tx = self.job_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let Some(port) = ensure_server() else {
                 let _ = tx.send(Job::Status(
                     "Не удалось запустить локальный сервер (рядом с GUI нужен poiskovik.exe)"
                         .to_string(),
                 ));
+                egui_ctx.request_repaint();
                 return;
             };
             let mut url = format!(
@@ -517,12 +577,19 @@ impl App {
             }
             open_url(&url);
             let _ = tx.send(Job::Status(format!("Открыто в браузере: {url}")));
+            egui_ctx.request_repaint();
         });
     }
 
     /// Сколько документов индекса относится к каждой папке.
-    fn folder_counts(&mut self) -> Vec<(String, usize)> {
+    ///
+    /// Никогда не читает `docs_meta` на UI-потоке: при первом открытии настроек
+    /// запускает фоновый подсчёт и сразу возвращает `None` («подсчёт…»).
+    fn folder_counts(&mut self) -> Vec<(String, Option<usize>)> {
         let roots = parse_roots(&self.settings_text);
+        if roots.is_empty() {
+            return Vec::new();
+        }
         if let Some(cached) = &self.counts_cache
             && cached.len() == roots.len()
             && cached
@@ -530,14 +597,36 @@ impl App {
                 .zip(&roots)
                 .all(|((root, _), cur)| root == cur)
         {
-            return cached.clone();
+            return cached
+                .iter()
+                .map(|(root, count)| (root.clone(), Some(*count)))
+                .collect();
         }
-        // Потоковый подсчёт по docs_meta: без загрузки всего манифеста и списка
-        // путей в память (на миллионах документов это иначе «подвешивает» настройки).
-        let counts = storage::count_meta_by_prefix(&storage::index_dir(), &roots);
-        let result: Vec<(String, usize)> = roots.into_iter().zip(counts).collect();
-        self.counts_cache = Some(result.clone());
-        result
+        if !self.edit_roots && self.counts_pending.as_ref() != Some(&roots) {
+            self.counts_pending = Some(roots.clone());
+            self.counts_rev = self.counts_rev.wrapping_add(1);
+            let rev = self.counts_rev;
+            let dir = storage::index_dir();
+            let roots_bg = roots.clone();
+            let tx = self.job_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let counts = storage::count_meta_by_prefix(&dir, &roots_bg);
+                let _ = tx.send(Job::FolderCounts {
+                    roots: roots_bg,
+                    counts,
+                    rev,
+                });
+                ctx.request_repaint();
+            });
+        }
+        roots.into_iter().map(|root| (root, None)).collect()
+    }
+
+    fn invalidate_folder_counts(&mut self) {
+        self.counts_cache = None;
+        self.counts_pending = None;
+        self.counts_rev = self.counts_rev.wrapping_add(1);
     }
 
     /// Запускает скачивание и установку доступного обновления.
@@ -664,9 +753,11 @@ impl App {
             return;
         }
         if let Some(roots) = self.pending_roots.take() {
-            if !roots.is_empty() {
+            let settings = storage::load_settings(&storage::index_dir());
+            let active = storage::active_roots(&roots, &settings.disabled_roots);
+            if !active.is_empty() {
                 self.forced = false;
-                self.begin_index(roots);
+                self.begin_index(active);
                 self.status = "Индексация возобновлена при простое…".to_string();
             }
             return;
@@ -674,7 +765,8 @@ impl App {
         if !self.auto_index {
             return;
         }
-        let roots = storage::load_settings(&storage::index_dir()).roots;
+        let settings = storage::load_settings(&storage::index_dir());
+        let roots = storage::active_roots(&settings.roots, &settings.disabled_roots);
         if should_auto_index(idle, self.idle_indexed, !roots.is_empty()) {
             self.idle_indexed = true;
             self.forced = false;
@@ -819,18 +911,38 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Перечитывает индекс с диска и обновляет строку статуса.
-    fn reload(&mut self) {
-        let state = load_index_state(&storage::index_dir());
-        self.apply_index_state(state);
+    /// Перечитывает индекс с диска в фоне: открытие Tantivy/чтение `index.bin`
+    /// не должно замораживать UI (меню «Обновить индекс», вотчер, конец прохода).
+    fn reload_async(&mut self, ctx: &egui::Context, status: Option<String>) {
+        if self.loading {
+            match (&mut self.reload_pending, status) {
+                (slot, Some(msg)) => *slot = Some(Some(msg)),
+                (slot @ None, None) => *slot = Some(None),
+                _ => {}
+            }
+            return;
+        }
+        self.loading = true;
+        self.status = "Обновление индекса…".to_string();
+        let dir = storage::index_dir();
+        let tx = self.job_tx.clone();
+        let egui_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let state = load_index_state(&dir);
+            let _ = tx.send(Job::Reloaded {
+                state: Box::new(state),
+                status,
+            });
+            egui_ctx.request_repaint();
+        });
     }
 
-    /// Применяет загруженное состояние индекса (из фонового потока или `reload`).
+    /// Применяет загруженное состояние индекса (из фонового потока).
     fn apply_index_state(&mut self, state: IndexState) {
         self.index = state.index;
         self.index_error = state.index_error;
         self.loading = false;
-        self.counts_cache = None;
+        self.invalidate_folder_counts();
         if state.status.is_empty() {
             self.refresh_status();
         } else {
@@ -993,10 +1105,9 @@ impl App {
                         self.restart_watcher();
                         return;
                     }
-                    self.reload();
-                    self.restart_watcher();
-                    // Результат индексации важнее общего статуса — показываем его.
-                    self.status = msg;
+                    // Перечитываем индекс в фоне, чтобы не подвешивать окно после
+                    // многоминутной индексации. Статус msg сохраняем после reload.
+                    self.reload_async(ctx, Some(msg));
                 }
                 Job::Status(msg) => {
                     self.status = msg;
@@ -1004,6 +1115,33 @@ impl App {
                 Job::Loaded(state) => {
                     self.apply_index_state(*state);
                     self.restart_watcher();
+                    if let Some(next) = self.reload_pending.take() {
+                        self.reload_async(ctx, next);
+                    }
+                }
+                Job::Reloaded { state, status } => {
+                    self.apply_index_state(*state);
+                    self.restart_watcher();
+                    if let Some(next) = self.reload_pending.take() {
+                        self.reload_async(ctx, next);
+                    } else if let Some(msg) = status {
+                        self.status = msg;
+                    }
+                }
+                Job::FolderCounts { roots, counts, rev } => {
+                    if rev == self.counts_rev && self.counts_pending.as_ref() == Some(&roots) {
+                        self.counts_pending = None;
+                        let pairs: Vec<(String, usize)> = roots.into_iter().zip(counts).collect();
+                        let current = parse_roots(&self.settings_text);
+                        if current.len() == pairs.len()
+                            && pairs
+                                .iter()
+                                .zip(&current)
+                                .all(|((root, _), cur)| root == cur)
+                        {
+                            self.counts_cache = Some(pairs);
+                        }
+                    }
                 }
                 Job::Searched {
                     generation,
@@ -1014,9 +1152,10 @@ impl App {
                 }
                 Job::IndexUpdated(msg) => {
                     if !self.indexing {
-                        self.reload();
+                        self.reload_async(ctx, Some(msg));
+                    } else {
+                        self.status = msg;
                     }
-                    self.status = msg;
                 }
                 Job::UpdateAvailable(info) => {
                     let version = info.version.clone();
@@ -1056,7 +1195,7 @@ impl App {
             self.toggle_window(ctx);
         }
         // Клик левой кнопкой по иконке в трее — показать/скрыть окно (как в GDS).
-        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+        while let Ok(event) = self.tray_rx.try_recv() {
             if matches!(
                 event,
                 tray_icon::TrayIconEvent::Click {
@@ -1068,11 +1207,11 @@ impl App {
                 self.toggle_window(ctx);
             }
         }
-        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+        while let Ok(event) = self.menu_rx.try_recv() {
             if Some(&event.id) == self.menu_search.as_ref() {
                 self.show_search_from_tray(ctx);
             } else if Some(&event.id) == self.menu_reload.as_ref() {
-                self.reload();
+                self.reload_async(ctx, None);
             } else if Some(&event.id) == self.menu_settings.as_ref() {
                 self.open_settings();
             } else if Some(&event.id) == self.menu_quit.as_ref() {
@@ -1087,6 +1226,7 @@ impl App {
     fn open_settings(&mut self) {
         let settings = storage::load_settings(&storage::index_dir());
         self.settings_text = storage::dedupe_roots(&settings.roots).join("\n");
+        self.disabled_roots = storage::dedupe_roots(&settings.disabled_roots);
         self.show_info = false;
         self.show_settings = true;
     }
@@ -1282,16 +1422,31 @@ fn short_name(path: &str) -> String {
 }
 
 /// Ставит глобальный хук клавиатуры и создаёт иконку в трее.
+///
+/// События трея/меню пересылаются через каналы и будят egui через
+/// `request_repaint()` — без постоянного фонового таймера перерисовки.
 fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
     #[cfg(not(windows))]
     let (tx, rx) = std::sync::mpsc::channel::<Signal>();
-    #[cfg(windows)]
-    let _ = cc;
     #[cfg(not(windows))]
     {
-        let _ = cc;
-        rdev_hook::spawn(tx);
+        rdev_hook::spawn(tx, cc.egui_ctx.clone());
     }
+    #[cfg(windows)]
+    blocking_hook::set_repaint_context(&cc.egui_ctx);
+
+    let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+    let tray_ctx = cc.egui_ctx.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+        let _ = tray_tx.send(event);
+        tray_ctx.request_repaint();
+    }));
+    let (menu_tx, menu_rx) = std::sync::mpsc::channel();
+    let menu_ctx = cc.egui_ctx.clone();
+    tray_icon::menu::MenuEvent::set_event_handler(Some(move |event| {
+        let _ = menu_tx.send(event);
+        menu_ctx.request_repaint();
+    }));
 
     // Трей-иконка и меню.
     let menu = tray_icon::menu::Menu::new();
@@ -1319,6 +1474,8 @@ fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
         menu_reload: Some(reload_item.id().clone()),
         menu_settings: Some(settings_item.id().clone()),
         menu_quit: Some(quit_item.id().clone()),
+        tray_rx,
+        menu_rx,
     }
 }
 
@@ -1335,7 +1492,7 @@ mod rdev_hook {
 
     use super::Signal;
 
-    pub fn spawn(tx: Sender<Signal>) {
+    pub fn spawn(tx: Sender<Signal>, ctx: eframe::egui::Context) {
         std::thread::spawn(move || {
             let mut detector = Detector::new();
             let callback = move |event: Event| {
@@ -1351,6 +1508,7 @@ mod rdev_hook {
                 if pressed {
                     if detector.key_down(key) {
                         let _ = tx.send(Signal::Toggle);
+                        ctx.request_repaint();
                     }
                 } else {
                     detector.key_up(key);

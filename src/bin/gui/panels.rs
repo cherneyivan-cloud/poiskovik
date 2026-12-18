@@ -158,7 +158,7 @@ fn draw_index_progress(app: &App, ui: &mut egui::Ui) {
     );
 }
 
-fn roots_card(counts: &[(String, usize)], ui: &mut egui::Ui) {
+fn roots_card(counts: &[(String, Option<usize>)], disabled: &[String], ui: &mut egui::Ui) {
     if counts.is_empty() {
         ui.label(
             egui::RichText::new("Папки не заданы. Добавьте их в настройках.")
@@ -179,7 +179,9 @@ fn roots_card(counts: &[(String, usize)], ui: &mut egui::Ui) {
                     ui.separator();
                 }
                 ui.horizontal(|ui| {
-                    let path_w = (ui.available_width() - 150.0).max(120.0);
+                    let is_disabled = storage::root_is_disabled(disabled, root);
+                    let reserve = if is_disabled { 330.0 } else { 150.0 };
+                    let path_w = (ui.available_width() - reserve).max(80.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(path_w, 20.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -197,18 +199,33 @@ fn roots_card(counts: &[(String, usize)], ui: &mut egui::Ui) {
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if *count == 0 {
-                            ui.label(
-                                egui::RichText::new("нет в индексе")
-                                    .color(c_muted())
-                                    .size(11.5),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new(format!("{} документов", format_count(*count)))
-                                    .color(c_green())
-                                    .size(11.5),
-                            );
+                        match count {
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("подсчёт…").color(c_muted()).size(11.5),
+                                );
+                            }
+                            Some(0) => {
+                                ui.label(
+                                    egui::RichText::new("нет в индексе")
+                                        .color(c_muted())
+                                        .size(11.5),
+                                );
+                            }
+                            Some(n) => {
+                                ui.label(
+                                    egui::RichText::new(format!("{} документов", format_count(*n)))
+                                        .color(if is_disabled { c_muted() } else { c_green() })
+                                        .size(11.5),
+                                );
+                                if is_disabled {
+                                    ui.label(
+                                        egui::RichText::new("выключена из обновления")
+                                            .color(c_muted())
+                                            .size(11.0),
+                                    );
+                                }
+                            }
                         }
                     });
                 });
@@ -417,12 +434,15 @@ impl App {
 
                     // ==== Настройки поиска ====
                     settings_section(ui, "Настройки поиска");
-                    ui.label(
-                        egui::RichText::new(
-                            "Папки для индексирования. Добавьте их кнопкой или впишите по одной в строке:",
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Папки для индексирования. Галочка «обновлять» включает/выключает папку из обновления; найденное остаётся в поиске.",
+                            )
+                            .color(c_muted())
+                            .size(12.5),
                         )
-                        .color(c_muted())
-                        .size(12.5),
+                        .wrap(),
                     );
                     ui.add_space(4.0);
 
@@ -437,7 +457,12 @@ impl App {
                             .id_salt("roots_list")
                             .show(ui, |ui| {
                                 for (root, count) in &counts {
+                                    let mut enabled =
+                                        !storage::root_is_disabled(&self.disabled_roots, root);
+                                    let row_w = ui.available_width();
                                     ui.horizontal(|ui| {
+                                        ui.set_max_width(row_w);
+                                        let row_left = ui.cursor().min.x;
                                         if ui
                                             .small_button("X")
                                             .on_hover_text("Убрать папку")
@@ -458,27 +483,89 @@ impl App {
                                             }
                                             self.settings_text = kept.join("\n");
                                         }
-                                        let max_w = (ui.available_width() - 130.0).max(120.0);
+                                        let toggle = ui
+                                            .checkbox(&mut enabled, "обновлять")
+                                            .on_hover_text(
+                                                "Обновлять папку при индексации и слежении; снимите — папка выключится из обновления, найденные документы останутся в поиске",
+                                            );
+                                        if toggle.changed() {
+                                            let norm = storage::normalize_root_path(root);
+                                            if enabled {
+                                                self.disabled_roots.retain(|r| {
+                                                    !storage::root_covers(r, &norm)
+                                                });
+                                            } else if !storage::root_is_disabled(
+                                                &self.disabled_roots,
+                                                &norm,
+                                            ) {
+                                                self.disabled_roots.push(norm.clone());
+                                            }
+                                            self.disabled_roots =
+                                                storage::dedupe_roots(&self.disabled_roots);
+                                            let mut settings =
+                                                storage::load_settings(&index_dir);
+                                            settings.disabled_roots =
+                                                self.disabled_roots.clone();
+                                            let _ = storage::save_settings(&index_dir, &settings);
+                                            self.status = if enabled {
+                                                format!("Папка включена в обновление: {norm}")
+                                            } else {
+                                                format!("Папка выключена из обновления: {norm}")
+                                            };
+                                            self.restart_watcher();
+                                        }
+                                        let right_w = if enabled { 150.0 } else { 230.0 };
+                                        let used = (ui.cursor().min.x - row_left).max(0.0);
+                                        let path_w = (row_w - used - right_w - 16.0).max(80.0);
                                         ui.add_sized(
-                                            [max_w, 18.0],
+                                            [path_w, 18.0],
                                             egui::Label::new(
-                                                egui::RichText::new(root).monospace(),
+                                                egui::RichText::new(root)
+                                                    .monospace()
+                                                    .color(if enabled { c_text() } else { c_muted() }),
                                             )
                                             .truncate(),
                                         )
                                         .on_hover_text(root);
-                                        if *count == 0 {
-                                            ui.label(
-                                                egui::RichText::new("нет в индексе").weak(),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{count} документов"
-                                                ))
-                                                .color(c_green()),
-                                            );
-                                        }
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(right_w, 18.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                match count {
+                                                    None => {
+                                                        ui.label(
+                                                            egui::RichText::new("подсчёт…")
+                                                                .color(c_muted()),
+                                                        );
+                                                    }
+                                                    Some(0) => {
+                                                        ui.label(
+                                                            egui::RichText::new("нет в индексе")
+                                                                .weak(),
+                                                        );
+                                                    }
+                                                    Some(n) => {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} документов",
+                                                                format_count(*n)
+                                                            ))
+                                                            .color(if enabled {
+                                                                c_green()
+                                                            } else {
+                                                                c_muted()
+                                                            }),
+                                                        );
+                                                    }
+                                                }
+                                                if !enabled {
+                                                    ui.label(
+                                                        egui::RichText::new("выключена")
+                                                            .color(c_muted()),
+                                                    );
+                                                }
+                                            },
+                                        );
                                     });
                                 }
                             });
@@ -527,7 +614,10 @@ impl App {
                     ui.add_space(8.0);
                     ui.checkbox(
                         &mut self.auto_index,
-                        "Обновлять индекс при простое компьютера (≥ 10 минут)",
+                        "Обновлять папки: следить за изменениями и обновлять при простое (≥ 10 минут)",
+                    )
+                    .on_hover_text(
+                        "Снимите галочку, чтобы полностью выключить обновление папок (и слежение, и автоиндексацию). Сохраняется кнопкой «Сохранить».",
                     );
                     let advanced = ui
                         .checkbox(
@@ -570,6 +660,7 @@ impl App {
                                 settings.advanced_query = self.advanced_query;
                                 settings.prevent_sleep = self.prevent_sleep;
                                 settings.autostart = self.autostart;
+                                settings.disabled_roots = self.disabled_roots.clone();
                                 if let Err(e) = storage::save_settings(&index_dir, &settings) {
                                     self.status =
                                         format!("Не удалось сохранить настройки: {e}");
@@ -595,6 +686,7 @@ impl App {
                                 settings.advanced_query = self.advanced_query;
                                 settings.prevent_sleep = self.prevent_sleep;
                                 settings.autostart = self.autostart;
+                                settings.disabled_roots = self.disabled_roots.clone();
                                 if let Err(e) = storage::save_settings(&index_dir, &settings) {
                                     self.status =
                                         format!("Не удалось сохранить настройки: {e}");
@@ -691,7 +783,7 @@ impl App {
                     ui.separator();
                     settings_section(ui, "Папки в индексе");
                     let counts = self.folder_counts();
-                    roots_card(&counts, ui);
+                    roots_card(&counts, &self.disabled_roots, ui);
                     ui.add_space(8.0);
                     ui.separator();
                     ui.horizontal(|ui| {
