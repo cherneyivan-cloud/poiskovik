@@ -833,6 +833,77 @@ fn empty_documents_are_not_collapsed() {
 }
 
 #[test]
+fn dir_filter_matches_folder_name_before_limit() {
+    let doc = |id: u64, path: &str, name: &str, content: &str| crate::core::Document {
+        id,
+        path: path.into(),
+        file_name: name.into(),
+        category: Category::File,
+        size: content.len() as u64,
+        mtime_ms: 0,
+        title: None,
+        content: content.into(),
+        email: None,
+    };
+    let mut docs = vec![
+        doc(
+            0,
+            "N:\\other\\1695.20-ТКР2.3.1\\target.txt",
+            "target.txt",
+            "projectmarker",
+        ),
+        doc(
+            1,
+            "N:\\other\\1695.20-ТКР2.3.1.pdf",
+            "1695.20-ТКР2.3.1.pdf",
+            "projectmarker",
+        ),
+    ];
+    for i in 0..20 {
+        docs.push(doc(
+            i + 10,
+            &format!("N:\\other\\ranked{i}\\file.txt"),
+            "file.txt",
+            "projectmarker projectmarker projectmarker",
+        ));
+    }
+    let idx = Index::build(docs);
+    let opts = SearchOptions {
+        limit: 1,
+        dir_filter: Some("1695.20-ТКР2.3.1".into()),
+        ..Default::default()
+    };
+    let (hits, total) = idx.search_with_total("projectmarker", &opts);
+    assert_eq!(total, 1, "фильтр применяется до limit/ранжирования");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file_name, "target.txt");
+
+    // Несколько слов фильтра должны все встречаться в пути каталога.
+    let (hits, total) = idx.search_with_total(
+        "projectmarker",
+        &SearchOptions {
+            limit: 5,
+            dir_filter: Some("other 1695.20".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(total, 1);
+    assert_eq!(hits[0].file_name, "target.txt");
+
+    // Имя файла не участвует в фильтре по папке.
+    let (hits, total) = idx.search_with_total(
+        "projectmarker",
+        &SearchOptions {
+            limit: 5,
+            dir_filter: Some("target.txt".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(total, 0);
+    assert!(hits.is_empty());
+}
+
+#[test]
 fn collapse_respects_limit() {
     // Три уникальных документа + копия первого: при limit=2 остаётся два результата.
     let a = make_doc(0, "a.txt", "needle one");

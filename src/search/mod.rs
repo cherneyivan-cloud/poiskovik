@@ -9,6 +9,34 @@ pub mod tantivy_engine;
 
 pub use index::{Index, SearchHit, SearchOptions};
 
+/// Слова фильтра по папке: нижний регистр, единый разделитель, без пустых.
+pub fn folder_filter_terms(filter: &str) -> Vec<String> {
+    filter
+        .trim()
+        .to_lowercase()
+        .replace('/', "\\")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Совпадает ли каталог файла с фильтром по имени/части пути папки.
+///
+/// Имя файла в проверке не участвует; все слова фильтра должны встречаться
+/// в пути каталога (без учёта регистра, `/` и `\` равнозначны).
+pub fn dir_matches(path: &str, filter: &str) -> bool {
+    let terms = folder_filter_terms(filter);
+    if terms.is_empty() {
+        return true;
+    }
+    let dir = path
+        .rsplit_once(['\\', '/'])
+        .map(|(d, _)| d)
+        .unwrap_or(path);
+    let dir = dir.to_lowercase().replace('/', "\\");
+    terms.iter().all(|term| dir.contains(term))
+}
+
 /// Поисковый движок: прежний in-memory или дисковый Tantivy (P2-5).
 pub enum Engine {
     Legacy(Index),

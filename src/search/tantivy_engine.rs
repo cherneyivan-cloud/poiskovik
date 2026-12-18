@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur, PhraseQuery, Query,
-    TermQuery,
+    RegexQuery, TermQuery,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TantivyDocument, TextFieldIndexing, TextOptions, Value as _,
@@ -26,6 +26,7 @@ use tantivy::{Index, IndexReader, TantivyError, Term};
 
 use crate::core::{Category, Document};
 use crate::search::advanced::{self, Expr as AdvExpr, Field as AdvField};
+use crate::search::folder_filter_terms;
 use crate::search::query::parse as parse_query;
 use crate::search::{SearchHit, SearchOptions};
 
@@ -78,6 +79,24 @@ fn ext_of(name: &str) -> String {
     name.rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// Regex по сырому `path_lc`: подстрока термина в пути каталога, а не в имени
+/// файла (после совпадения обязан остаться разделитель каталога).
+fn dir_filter_regex(term: &str) -> String {
+    let mut out = String::from(".*");
+    for ch in term.chars() {
+        match ch {
+            '\\' | '/' => out.push_str("[\\\\/]"),
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str(".*[\\\\/].*");
+    out
 }
 
 fn category_from_xml(value: &str) -> Category {
@@ -354,6 +373,7 @@ impl TantivyEngine {
             Some(expr) => self.build_advanced(expr, false),
             None => self.build_query(&pq, false),
         };
+        let exact = self.with_dir_filter(exact, opts.dir_filter.as_deref())?;
         let mut result = searcher.search(&*exact, &collector)?;
         // Часть слова («Доброква» → «Доброквашин»): если точных терминов нет,
         // повторяем запрос с префиксным раскрытием (дороже, поэтому только fallback).
@@ -366,6 +386,7 @@ impl TantivyEngine {
                 Some(expr) => self.build_advanced(expr, true),
                 None => self.build_query(&pq, true),
             };
+            let prefixed = self.with_dir_filter(prefixed, opts.dir_filter.as_deref())?;
             result = searcher.search(&*prefixed, &collector)?;
         }
         // Подсветка: для расширенного запроса — слова из дерева условий.
@@ -440,6 +461,32 @@ impl TantivyEngine {
 
     /// Схлопывает копии по хэшу содержимого, версии по имени и цепочки писем —
     /// как прежний движок, но по уже найденной выборке.
+    /// Фильтр по имени/части пути папки поверх основного запроса.
+    ///
+    /// `path_lc` хранит полный путь одним сырым термом, поэтому подстрока
+    /// каталога выражается RegexQuery с обязательным разделителем после
+    /// совпадения — так имя файла в фильтр не попадает.
+    fn with_dir_filter(
+        &self,
+        query: Box<dyn Query>,
+        filter: Option<&str>,
+    ) -> Result<Box<dyn Query>, TantivyError> {
+        let Some(filter) = filter else {
+            return Ok(query);
+        };
+        let terms = folder_filter_terms(filter);
+        if terms.is_empty() {
+            return Ok(query);
+        }
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
+        for term in &terms {
+            let pattern = dir_filter_regex(term);
+            let re = RegexQuery::from_pattern(&pattern, self.fields.path_lc)?;
+            clauses.push((Occur::Must, Box::new(re)));
+        }
+        Ok(Box::new(BooleanQuery::new(clauses)))
+    }
+
     fn group_hits(
         &self,
         raw: Vec<(SearchHit, u64)>,
@@ -1393,6 +1440,89 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 120_000);
+    }
+
+    #[test]
+    fn tantivy_dir_filter_matches_folder_name_before_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "poiskovik_tantivy_dir_filter_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |path: &str, name: &str, content: &str| Document {
+            id: 0,
+            path: path.into(),
+            file_name: name.into(),
+            category: Category::File,
+            size: content.len() as u64,
+            mtime_ms: 1,
+            title: None,
+            content: content.into(),
+            email: None,
+        };
+        let mut docs = vec![
+            make(
+                "N:\\other\\1695.20-ТКР1.1.3+СВОР\\target.pdf",
+                "target.pdf",
+                "projectmarker",
+            ),
+            make(
+                "N:\\other\\1695.20-ТКР1.1.3+СВОР.pdf",
+                "1695.20-ТКР1.1.3+СВОР.pdf",
+                "projectmarker",
+            ),
+        ];
+        for i in 0..20 {
+            docs.push(make(
+                &format!("N:\\other\\ranked{i}\\file.txt"),
+                "file.txt",
+                "projectmarker projectmarker projectmarker",
+            ));
+        }
+        let mut writer = StreamWriter::open_or_create(&dir).expect("writer");
+        for doc in &docs {
+            let hash = document_hash(doc);
+            writer.upsert(&[(doc.clone(), hash)]).unwrap();
+        }
+        writer.commit().unwrap();
+        let engine = TantivyEngine::open(&dir).expect("открытие индекса");
+        let opts = SearchOptions {
+            limit: 1,
+            dir_filter: Some("1695.20-ТКР1.1.3+СВОР".into()),
+            ..Default::default()
+        };
+        let (hits, total) = engine.search_with_total("projectmarker", &opts);
+        assert_eq!(total, 1, "фильтр применяется до limit");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_name, "target.pdf");
+
+        let (hits, total) = engine.search_with_total(
+            "projectmarker",
+            &SearchOptions {
+                limit: 5,
+                dir_filter: Some("other ТКР1.1.3".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(total, 1);
+        assert_eq!(hits[0].file_name, "target.pdf");
+
+        let (hits, total) = engine.search_with_total(
+            "projectmarker",
+            &SearchOptions {
+                limit: 5,
+                dir_filter: Some("target.pdf".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(total, 0);
+        assert!(hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

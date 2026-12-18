@@ -15,6 +15,7 @@ use bincode::Options as _;
 use crate::core::{Category, Document};
 use crate::indexer::classify::extension;
 use crate::search::Ranking;
+use crate::search::dir_matches;
 use crate::search::query::{ParsedQuery, parse};
 use crate::tokenizer::tokenize_stemmed;
 
@@ -108,6 +109,8 @@ pub struct SearchOptions {
     /// Расширенный синтаксис запроса: `И/ИЛИ/НЕ`, кавычки, `AROUND(N)`,
     /// операторы `filetype:`, `intitle:`, `inurl:`, `allintext:` и т.п.
     pub advanced: bool,
+    /// Фильтр по имени/части пути папки (без имени файла).
+    pub dir_filter: Option<String>,
 }
 
 impl Default for SearchOptions {
@@ -119,6 +122,7 @@ impl Default for SearchOptions {
             group_versions: true,
             group_threads: true,
             advanced: false,
+            dir_filter: None,
         }
     }
 }
@@ -475,10 +479,15 @@ impl Index {
                 .postings
                 .get(term)
                 .expect("точный термин есть в индексе");
-            let total = list.len();
-            let idf = self.idf(term);
-            let mut scored: Vec<(u32, f64)> = list
+            let dir_filter = opts.dir_filter.as_deref();
+            let filtered: Vec<&Posting> = list
                 .iter()
+                .filter(|p| dir_filter.is_none_or(|f| dir_matches(&self.doc(p.doc).path, f)))
+                .collect();
+            let total = filtered.len();
+            let idf = self.idf(term);
+            let mut scored: Vec<(u32, f64)> = filtered
+                .into_iter()
                 .map(|p| (p.doc, idf * self.field_score(p)))
                 .collect();
             if opts.ranking == Ranking::Recency {
@@ -536,6 +545,9 @@ impl Index {
 
         // Фильтры и фразы.
         docs.retain(|&d| self.matches_filters(d, &pq) && self.matches_phrases(d, &pq));
+        if let Some(filter) = opts.dir_filter.as_deref() {
+            docs.retain(|&d| dir_matches(&self.doc(d).path, filter));
+        }
         let total = docs.len();
 
         let hits = match opts.ranking {
@@ -904,7 +916,13 @@ impl Index {
         }
         // (doc, база балла, в имени?, начало, конец) — точные байтовые границы в тексте.
         let mut found: Vec<(u32, f64, bool, usize, usize)> = Vec::new();
+        let dir_filter = opts.dir_filter.as_deref();
         for (idx, doc) in self.docs.iter().enumerate() {
+            if let Some(filter) = dir_filter
+                && !dir_matches(&doc.path, filter)
+            {
+                continue;
+            }
             if let Some((a, b)) = find_ci(&doc.file_name, raw) {
                 found.push((idx as u32, 100.0, true, a, b));
                 continue;

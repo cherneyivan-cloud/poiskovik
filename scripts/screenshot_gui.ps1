@@ -62,6 +62,7 @@ if ($Dark -or $Roots) {
 }
 
 $env:GDESKTOP_INDEX_DIR = $idx
+$env:GDESKTOP_NO_TRAY = "1"
 $guiArgs = @()
 if ($Query) { $guiArgs += @("--query", $Query) }
 if ($Settings) { $guiArgs += "--settings" }
@@ -124,5 +125,6 @@ finally {
         Stop-Process -Id $gui.Id -Force
     }
     Remove-Item Env:\GDESKTOP_INDEX_DIR -ErrorAction SilentlyContinue
+    Remove-Item Env:\GDESKTOP_NO_TRAY -ErrorAction SilentlyContinue
     Remove-Item Env:\GDESKTOP_ENGINE -ErrorAction SilentlyContinue
 }

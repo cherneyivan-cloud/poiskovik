@@ -511,6 +511,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 group_versions: !all_versions && !no_grouping,
                 group_threads: !all_threads && !no_grouping,
                 advanced,
+                dir_filter: None,
             };
             let (hits, total) = index.search_with_total(&query, &opts);
             if json {

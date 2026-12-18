@@ -1,0 +1,344 @@
+//! Проверки безопасности внедрения этапов снижения размера кеша.
+//!
+//! Все тесты работают только с временными индексами в `%TEMP%` и не трогают
+//! реальный каталог индекса. Они фиксируют контракт, который должны сохранить
+//! V1 (чистка/форматы), V2 (merge/схема), V3 (дедупликация контента) и
+//! поэтапная миграция с атомарным переключением и откатом.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+fn cli() -> &'static str {
+    env!("CARGO_BIN_EXE_poiskovik-cli")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "poiskovik_cache_safety_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(cli())
+        .args(args)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("запуск poiskovik-cli");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn index_dir(index: &Path, corpus: &Path) -> (bool, String, String) {
+    let index = index.to_string_lossy().into_owned();
+    let corpus = corpus.to_string_lossy().into_owned();
+    run(&["--index-dir", &index, "index", &corpus])
+}
+
+fn search_json(index: &Path, query: &str) -> Vec<Value> {
+    let index = index.to_string_lossy().into_owned();
+    let (ok, out, err) = run(&["--index-dir", &index, "search", query, "-n", "20", "--json"]);
+    assert!(ok, "поиск '{query}' не выполнился: {err}\n{out}");
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("некорректный JSON поиска: {e}\n{out}"))
+}
+
+fn hit_paths(hits: &[Value]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for hit in hits {
+        if let Some(path) = hit["path"].as_str() {
+            paths.push(path.to_string());
+        }
+        if let Some(dups) = hit["duplicate_paths"].as_array() {
+            for dup in dups {
+                if let Some(path) = dup.as_str() {
+                    paths.push(path.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn has_path_suffix(hits: &[Value], suffix: &str) -> bool {
+    hit_paths(hits).iter().any(|p| p.ends_with(suffix))
+}
+
+fn meta_key(meta: &poiskovik::storage::DocInfoMap, suffix: &str) -> Option<String> {
+    meta.keys().find(|k| k.ends_with(suffix)).cloned()
+}
+
+fn build_duplicate_corpus(corpus: &Path) {
+    let write = |rel: &str, content: &str| {
+        let path = corpus.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "dup_a/zebracopyone.txt",
+        "уникальныйдубльмаркер contentcopy",
+    );
+    write(
+        "dup_b/zebracopytwo.txt",
+        "уникальныйдубльмаркер contentcopy",
+    );
+    write(
+        "unique/uniquezebra.txt",
+        "одиночный контент singletonmarker",
+    );
+    write("phrase/adjacent.txt", "alphaone betatwo gammaunique");
+    write("phrase/gap.txt", "alphaone inserted betatwo gammaunique");
+    let pdf_dir = corpus.join("1695.20-ТКР1.1.3");
+    std::fs::create_dir_all(&pdf_dir).unwrap();
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/sample.pdf"),
+        pdf_dir.join("1695.20-ТКР1.1.3.pdf"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn baseline_search_contract_for_cache_migrations() {
+    let base = temp_dir("contract");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    build_duplicate_corpus(&corpus);
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "индексация: {err}\n{out}");
+
+    // Точное имя файла с пунктуацией/кириллицей находится (не зависит от дедупа).
+    let hits = search_json(&index, "1695.20-ТКР1.1.3.pdf");
+    assert!(
+        has_path_suffix(&hits, "1695.20-ТКР1.1.3.pdf"),
+        "точное имя pdf не найдено: {hits:?}"
+    );
+
+    // Дубликаты контента остаются сгруппированными, обе копии доступны.
+    let hits = search_json(&index, "contentcopy");
+    assert!(!hits.is_empty(), "дубликат по контенту не найден");
+    let grouped = hits
+        .iter()
+        .find(|h| {
+            h["copies"].as_u64().unwrap_or(0) >= 2
+                && h["duplicate_paths"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+        })
+        .expect("группа дубликатов должна содержать copies>=2 и duplicate_paths");
+    let paths = hit_paths(std::slice::from_ref(grouped));
+    assert!(paths.iter().any(|p| p.ends_with("zebracopyone.txt")));
+    assert!(paths.iter().any(|p| p.ends_with("zebracopytwo.txt")));
+
+    // Поиск по имени каждой копии продолжает работать.
+    let hits = search_json(&index, "zebracopyone");
+    assert!(has_path_suffix(&hits, "zebracopyone.txt"));
+    let hits = search_json(&index, "zebracopytwo");
+    assert!(has_path_suffix(&hits, "zebracopytwo.txt"));
+
+    // Строгая фраза по content сохраняется (проверка будущей гигиены схемы).
+    let hits = search_json(&index, "\"alphaone betatwo\"");
+    assert!(has_path_suffix(&hits, "adjacent.txt"));
+    assert!(
+        !has_path_suffix(&hits, "gap.txt"),
+        "фраза не должна матчить документ с вставкой: {hits:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn content_hash_and_duplicate_update_invariants() {
+    let base = temp_dir("hash");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    std::fs::create_dir_all(&corpus).unwrap();
+    let dup1 = corpus.join("zebradupone.txt");
+    let dup2 = corpus.join("zebraduptwo.txt");
+    std::fs::write(&dup1, "dupcacheoldmarker одинаковый").unwrap();
+    std::fs::write(&dup2, "dupcacheoldmarker одинаковый").unwrap();
+    std::fs::write(corpus.join("uniqueonly.txt"), "uniquecachemarker").unwrap();
+    std::fs::write(corpus.join("empty.txt"), "").unwrap();
+
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "индексация: {err}\n{out}");
+    let meta = poiskovik::storage::load_docs_meta(&index);
+    let key1 = meta_key(&meta, "zebradupone.txt").expect("dup1 в метаданных");
+    let key2 = meta_key(&meta, "zebraduptwo.txt").expect("dup2 в метаданных");
+    let key_unique = meta_key(&meta, "uniqueonly.txt").expect("unique в метаданных");
+    let hash1 = meta[&key1].hash;
+    let hash2 = meta[&key2].hash;
+    assert_ne!(hash1, 0, "непустой контент имеет ненулевой hash");
+    assert_eq!(hash1, hash2, "одинаковый контент -> одинаковый hash");
+    assert_ne!(hash1, meta[&key_unique].hash);
+    if let Some(empty_key) = meta_key(&meta, "empty.txt") {
+        assert_eq!(
+            meta[&empty_key].hash, 0,
+            "пустой контент не должен попадать в группу дедупа"
+        );
+    }
+
+    // Изменяем одну копию: hash другой меняется, первая не затронута.
+    std::fs::write(&dup2, "dupcachenewmarker новый").unwrap();
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "повторная индексация: {err}\n{out}");
+    let meta = poiskovik::storage::load_docs_meta(&index);
+    assert_eq!(
+        meta[&key1].hash, hash1,
+        "неизменённая копия не переиндексируется"
+    );
+    let hash2_new = meta[&key2].hash;
+    assert_ne!(hash2_new, hash1);
+    let hits = search_json(&index, "dupcachenewmarker");
+    assert!(has_path_suffix(&hits, "zebraduptwo.txt"));
+    assert!(!has_path_suffix(&hits, "zebradupone.txt"));
+    let hits = search_json(&index, "dupcacheoldmarker");
+    assert!(has_path_suffix(&hits, "zebradupone.txt"));
+    assert!(!has_path_suffix(&hits, "zebraduptwo.txt"));
+
+    // Удаление первой копии убирает её из метаданных, вторая остаётся.
+    std::fs::remove_file(&dup1).unwrap();
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "индексация после удаления: {err}\n{out}");
+    let meta = poiskovik::storage::load_docs_meta(&index);
+    assert!(!meta.contains_key(&key1));
+    assert!(meta.contains_key(&key2));
+    let hits = search_json(&index, "dupcacheoldmarker");
+    assert!(!has_path_suffix(&hits, "zebradupone.txt"));
+    let hits = search_json(&index, "dupcachenewmarker");
+    assert!(has_path_suffix(&hits, "zebraduptwo.txt"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn staged_migration_lock_isolation_atomic_swap_and_rollback() {
+    let base = temp_dir("migration");
+    let corpus = base.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::write(corpus.join("migrationmarker.txt"), "migrationmarker").unwrap();
+    let current = base.join("current");
+    let next = base.join("next");
+    let backup = base.join("backup");
+
+    let (ok, out, err) = index_dir(&current, &corpus);
+    assert!(ok, "старый индекс: {err}\n{out}");
+    assert!(has_path_suffix(
+        &search_json(&current, "migrationmarker"),
+        "migrationmarker.txt"
+    ));
+
+    // Пока идёт сборка нового каталога, старый индекс остаётся доступен на чтение,
+    // а второй писатель в новый каталог не допускается блокировкой.
+    let lock = poiskovik::storage::IndexLock::try_acquire(&next)
+        .unwrap()
+        .expect("захват блокировки нового индекса");
+    assert!(
+        poiskovik::storage::IndexLock::try_acquire(&next)
+            .unwrap()
+            .is_none(),
+        "параллельный писатель должен получить отказ"
+    );
+    let (ok, out, err) = index_dir(&next, &corpus);
+    assert!(
+        !ok,
+        "индексация в занятый каталог должна отказать: {out}\n{err}"
+    );
+    assert!(has_path_suffix(
+        &search_json(&current, "migrationmarker"),
+        "migrationmarker.txt"
+    ));
+    drop(lock);
+
+    let (ok, out, err) = index_dir(&next, &corpus);
+    assert!(ok, "новый индекс: {err}\n{out}");
+    let old_meta: Vec<String> = poiskovik::storage::load_docs_meta(&current)
+        .keys()
+        .cloned()
+        .collect();
+    let new_meta: Vec<String> = poiskovik::storage::load_docs_meta(&next)
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        old_meta, new_meta,
+        "миграция не должна терять/добавлять пути"
+    );
+    assert!(has_path_suffix(
+        &search_json(&next, "migrationmarker"),
+        "migrationmarker.txt"
+    ));
+
+    // Атомарное переключение: current -> backup, next -> current.
+    std::fs::rename(&current, &backup).unwrap();
+    std::fs::rename(&next, &current).unwrap();
+    assert!(has_path_suffix(
+        &search_json(&current, "migrationmarker"),
+        "migrationmarker.txt"
+    ));
+
+    // Откат: неудачный current убираем в сторону, backup возвращаем на место.
+    let failed = base.join("failed_candidate");
+    std::fs::rename(&current, &failed).unwrap();
+    std::fs::rename(&backup, &current).unwrap();
+    assert!(has_path_suffix(
+        &search_json(&current, "migrationmarker"),
+        "migrationmarker.txt"
+    ));
+    assert!(
+        failed.exists(),
+        "кандидат сохраняется для разбора после отката"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v1_cleanup_of_legacy_service_files_keeps_search_working() {
+    let base = temp_dir("cleanup");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::write(corpus.join("cleanupmarker.txt"), "cleanupmarker").unwrap();
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "индексация: {err}\n{out}");
+
+    // V1: удаляем только легаси/служебные файлы, не являющиеся живым Tantivy
+    // и актуальными метаданными. Поиск обязан продолжить работать.
+    for name in [
+        "index.bin",
+        "index.json",
+        "scan_candidates.txt",
+        "scan_candidates.json",
+        "tantivy_manifest.bin",
+        "tantivy_manifest.json",
+        "tantivy_hashes.bin",
+    ] {
+        let path = index.join(name);
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    assert!(index.join("tantivy").join("meta.json").exists());
+    assert!(has_path_suffix(
+        &search_json(&index, "cleanupmarker"),
+        "cleanupmarker.txt"
+    ));
+    assert_eq!(
+        poiskovik::storage::load_docs_meta(&index).len(),
+        1,
+        "актуальные docs_meta сохраняются при чистке легаси"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

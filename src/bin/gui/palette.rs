@@ -187,14 +187,19 @@ impl App {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.dir_filter)
                     .hint_text(
-                        egui::RichText::new("часть пути...")
+                        egui::RichText::new("имя папки или часть пути...")
                             .color(egui::Color32::from_rgb(148, 163, 184)),
                     )
                     .desired_width(250.0)
                     .text_color(c_text()),
+            )
+            .on_hover_text(
+                "Фильтр по имени папки (без учёта регистра). Можно несколько слов — все должны встречаться в пути каталога; имя файла не учитывается.",
             );
             if edit.changed() {
-                self.run_search();
+                self.pending_search = true;
+                self.last_edit = Some(std::time::Instant::now());
+                ctx.request_repaint_after(std::time::Duration::from_millis(180));
             }
             if !self.dir_filter.is_empty()
                 && ui

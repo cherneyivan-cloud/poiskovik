@@ -923,6 +923,7 @@ fn handle_connection(
                         group_versions: true,
                         group_threads: true,
                         advanced,
+                        dir_filter: None,
                     },
                 )
             }))

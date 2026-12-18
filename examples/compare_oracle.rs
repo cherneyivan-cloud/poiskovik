@@ -86,6 +86,7 @@ fn main() {
                 group_versions: false,
                 group_threads: false,
                 advanced: false,
+                dir_filter: None,
             },
         );
         let our_order: Vec<String> = our_hits

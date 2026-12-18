@@ -61,6 +61,7 @@ def main() -> int:
     )
     env = os.environ.copy()
     env["GDESKTOP_INDEX_DIR"] = str(index)
+    env["GDESKTOP_NO_TRAY"] = "1"
     env["GDESKTOP_ACTIVE_SECONDS"] = "0"
     env["GDESKTOP_IDLE_MINUTES"] = "0.001"
 

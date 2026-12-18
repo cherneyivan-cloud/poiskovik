@@ -26,6 +26,8 @@ public class GdHotkeys {
 "@
 
 $ErrorActionPreference = 'Stop'
+# Смоук-тест принудительно завершает GUI, поэтому трей-иконку не создаём.
+$env:GDESKTOP_NO_TRAY = '1'
 $exe = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release\poiskovik.exe')).Path
 $title = 'poiskovik — поиск'
 

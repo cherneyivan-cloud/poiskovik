@@ -673,6 +673,8 @@ impl App {
         match poiskovik::update::install_update_and_restart(&new_exe) {
             Ok(()) => {
                 self.status = "Обновление установлено — перезапуск…".to_string();
+                // Снимаем иконку из трея до выхода: process::exit не запускает Drop.
+                drop(self.tray.take());
                 std::process::exit(0);
             }
             Err(e) => {
@@ -888,7 +890,7 @@ impl App {
                 }
             }
         }
-        self.tray = None;
+        drop(self.tray.take());
         std::process::exit(0);
     }
 
@@ -994,6 +996,11 @@ impl App {
         let query = self.query.clone();
         let filter = self.filter;
         let dir_filter = self.dir_filter.trim().to_lowercase();
+        let dir_filter = if dir_filter.is_empty() {
+            None
+        } else {
+            Some(dir_filter)
+        };
         let sort = self.sort;
         let advanced = self.advanced_query;
         let tx = self.job_tx.clone();
@@ -1013,6 +1020,7 @@ impl App {
                     &SearchOptions {
                         limit,
                         advanced,
+                        dir_filter: dir_filter.clone(),
                         ..Default::default()
                     },
                 )
@@ -1026,10 +1034,8 @@ impl App {
                 narrowed = true;
                 narrowed_hits = Some(hits.len());
             }
-            if !dir_filter.is_empty() {
-                hits.retain(|h| dir_matches(&h.path, &dir_filter));
+            if dir_filter.is_some() {
                 narrowed = true;
-                narrowed_hits = Some(hits.len());
             }
             if let Some(cutoff) = sort.cutoff_ms(now_ms()) {
                 hits.retain(|h| h.mtime_ms >= cutoff);
@@ -1355,15 +1361,6 @@ impl SortMode {
     }
 }
 
-/// Совпадает ли каталог файла с фильтром (подстрока пути без имени файла).
-fn dir_matches(path: &str, needle: &str) -> bool {
-    let dir = path
-        .rsplit_once(['\\', '/'])
-        .map(|(d, _)| d)
-        .unwrap_or(path);
-    dir.to_lowercase().contains(needle)
-}
-
 /// Текст с подсветкой вхождений запроса (без учёта регистра).
 fn highlighted_job(text: &str, query: &str) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -1422,6 +1419,42 @@ fn short_name(path: &str) -> String {
     format!("{cut}…")
 }
 
+/// Стабильный GUID иконки в трее (Windows).
+///
+/// Без GUID Windows различает значки по паре (HWND процесса, uID), поэтому
+/// после аварийного завершения/обновления в трее может остаться «мёртвая»
+/// копия, а новый запуск добавит ещё одну. С одним GUID Shell обновляет ту же
+/// запись, и в трее остаётся одна иконка «Поисковика».
+const TRAY_ICON_GUID: u128 = 0x9D5C_3A7E_1F42_4B8A_9C61_2E7F_5A8B_3D14;
+
+fn tray_disabled(no_tray: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = no_tray else {
+        return false;
+    };
+    let text = value.to_string_lossy();
+    let text = text.trim();
+    !(text.is_empty()
+        || text == "0"
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("no"))
+}
+
+fn tray_icon_owner_available() -> bool {
+    #[cfg(windows)]
+    {
+        // Один владелец иконки трея на пользовательскую сессию: второй
+        // экземпляр (например, с другим GDESKTOP_INDEX_DIR) не добавит копию.
+        let name: Vec<u16> = "Local\\poiskovik-tray-icon-singleton\0"
+            .encode_utf16()
+            .collect();
+        acquire_named_mutex(&name)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Ставит глобальный хук клавиатуры и создаёт иконку в трее.
 ///
 /// События трея/меню пересылаются через каналы и будят egui через
@@ -1457,14 +1490,20 @@ fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
     let quit_item = tray_icon::menu::MenuItem::new("Выход", true, None);
     let _ = menu.append_items(&[&search_item, &reload_item, &settings_item, &quit_item]);
 
-    let tray = match make_tray_icon() {
-        Ok(icon) => tray_icon::TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("Поисковик — поиск по файлам")
-            .with_icon(icon)
-            .build()
-            .ok(),
-        Err(_) => None,
+    let want_tray = !tray_disabled(std::env::var_os("GDESKTOP_NO_TRAY").as_deref());
+    let tray = if want_tray && tray_icon_owner_available() {
+        match make_tray_icon() {
+            Ok(icon) => tray_icon::TrayIconBuilder::new()
+                .with_guid(TRAY_ICON_GUID)
+                .with_menu(Box::new(menu))
+                .with_tooltip("Поисковик — поиск по файлам")
+                .with_icon(icon)
+                .build()
+                .ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
     };
 
     TraySetup {

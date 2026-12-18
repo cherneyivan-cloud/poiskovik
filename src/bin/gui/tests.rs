@@ -3,6 +3,7 @@
 use super::*;
 use poiskovik::core::Category;
 use poiskovik::core::Document;
+use poiskovik::search::dir_matches;
 
 #[cfg(windows)]
 #[test]
@@ -25,6 +26,17 @@ fn second_launch_is_rejected_by_singleton_mutex() {
         !acquire_named_mutex(&name),
         "второй запуск должен видеть занятый мьютекс и завершаться"
     );
+}
+
+#[test]
+fn tray_guid_is_stable_and_no_tray_env_is_parsed() {
+    assert_ne!(TRAY_ICON_GUID, 0, "GUID иконки трея должен быть задан");
+    assert!(!tray_disabled(None));
+    assert!(!tray_disabled(Some(std::ffi::OsStr::new(""))));
+    assert!(!tray_disabled(Some(std::ffi::OsStr::new("0"))));
+    assert!(!tray_disabled(Some(std::ffi::OsStr::new("false"))));
+    assert!(tray_disabled(Some(std::ffi::OsStr::new("1"))));
+    assert!(tray_disabled(Some(std::ffi::OsStr::new("yes"))));
 }
 
 #[test]
