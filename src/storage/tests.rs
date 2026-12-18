@@ -544,11 +544,50 @@ fn settings_roundtrip_and_roots_precedence() {
     save_settings(&dir, &with_disabled).unwrap();
     assert_eq!(indexing_roots(&dir), vec!["C:\\a".to_string()]);
     assert!(root_is_disabled(&with_disabled.disabled_roots, "C:\\b"));
-    assert!(root_is_disabled(
-        &with_disabled.disabled_roots,
-        "C:\\b\\sub"
-    ));
+    assert!(
+        !root_is_disabled(&with_disabled.disabled_roots, "C:\\b\\sub"),
+        "вложенная папка не считается выключенной вместе с родителем"
+    );
     assert!(!root_is_disabled(&with_disabled.disabled_roots, "C:\\a"));
+
+    // Вложенные корни отключаются независимо: выключение родителя не
+    // выключает дочерний корень, а выключение дочернего не выключает родителя.
+    let nested = vec![
+        "C:\\a".to_string(),
+        "C:\\a\\sub".to_string(),
+        "C:\\other".to_string(),
+    ];
+    assert_eq!(
+        active_roots(&nested, &["C:\\a".into()]),
+        vec!["C:\\a\\sub".to_string(), "C:\\other".to_string()]
+    );
+    assert_eq!(
+        active_roots(&nested, &["C:\\a\\sub".into()]),
+        vec!["C:\\a".to_string(), "C:\\other".to_string()]
+    );
+    // Активный вложенный корень обновляется, а остальное содержимое
+    // выключенного родителя сохраняется.
+    assert!(!path_is_preserved(
+        "C:\\a\\sub\\file.txt",
+        &["C:\\a\\sub".into()],
+        &["C:\\a".into()]
+    ));
+    assert!(path_is_preserved(
+        "C:\\a\\file.txt",
+        &["C:\\a\\sub".into()],
+        &["C:\\a".into()]
+    ));
+    // Выключенный вложенный корень сохраняется даже внутри активного родителя.
+    assert!(path_is_preserved(
+        "C:\\a\\sub\\file.txt",
+        &["C:\\a".into()],
+        &["C:\\a\\sub".into()]
+    ));
+    assert!(!path_is_preserved(
+        "C:\\a\\file.txt",
+        &["C:\\a".into()],
+        &["C:\\a\\sub".into()]
+    ));
 
     // Без настроек используется legacy-список.
     let legacy = temp_dir("settings_legacy");

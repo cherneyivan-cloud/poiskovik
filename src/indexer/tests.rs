@@ -659,3 +659,93 @@ fn disabled_root_documents_are_preserved_on_streaming_rescan() {
     assert!(meta.contains_key(&b.join("b.txt").display().to_string()));
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn nested_roots_can_be_disabled_independently() {
+    let base = std::env::temp_dir().join(format!(
+        "poiskovik_nested_roots_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let parent = base.join("parent");
+    let child = parent.join("child");
+    let index = base.join("index");
+    fs::create_dir_all(&child).unwrap();
+    let parent_file = parent.join("root.txt");
+    let child_file = child.join("child.txt");
+    fs::write(&parent_file, "родительский файл").unwrap();
+    fs::write(&child_file, "дочерний файл").unwrap();
+    let parent_root = parent.display().to_string();
+    let child_root = child.display().to_string();
+    let roots = vec![parent_root.clone(), child_root.clone()];
+    let progress = ScanProgress::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    streaming::index_folders_streaming(&index, &roots, &progress, &cancel).unwrap();
+    let initial = crate::storage::load_docs_meta(&index);
+    assert_eq!(initial.len(), 2);
+
+    // Выключен родитель, но дочерний корень остаётся активным: дочерний файл
+    // обновляется/добавляется, а остальное содержимое родителя сохраняется.
+    fs::write(&parent_file, "родительский файл изменён").unwrap();
+    let added_child = child.join("new.txt");
+    fs::write(&added_child, "новый дочерний файл").unwrap();
+    streaming::index_folders_streaming_preserving(
+        &index,
+        std::slice::from_ref(&child_root),
+        std::slice::from_ref(&parent_root),
+        &progress,
+        &cancel,
+    )
+    .unwrap();
+    let meta = crate::storage::load_docs_meta(&index);
+    let parent_key = parent_file.display().to_string();
+    let initial_parent_hash = initial.get(&parent_key).expect("родитель в индексе").hash;
+    let parent_after = meta.get(&parent_key).expect("родитель сохранён");
+    assert_eq!(
+        parent_after.hash, initial_parent_hash,
+        "файл выключенного родителя не переиндексирован"
+    );
+    assert!(meta.contains_key(&child_file.display().to_string()));
+    assert!(meta.contains_key(&added_child.display().to_string()));
+
+    // Теперь наоборот: активен родитель, выключен вложенный дочерний корень.
+    // Дочерние документы сохраняются, новый дочерний файл не индексируется,
+    // а активный родительский файл обновляется.
+    let child_hash_before = meta
+        .get(&child_file.display().to_string())
+        .expect("дочерний в индексе")
+        .hash;
+    let root_after_first = meta.get(&parent_key).expect("родитель в индексе").hash;
+    fs::write(&parent_file, "родительский файл ещё раз изменён").unwrap();
+    fs::write(&child_file, "дочерний файл изменён").unwrap();
+    let added_child2 = child.join("new2.txt");
+    fs::write(&added_child2, "второй новый дочерний файл").unwrap();
+    streaming::index_folders_streaming_preserving(
+        &index,
+        std::slice::from_ref(&parent_root),
+        std::slice::from_ref(&child_root),
+        &progress,
+        &cancel,
+    )
+    .unwrap();
+    let meta2 = crate::storage::load_docs_meta(&index);
+    assert_eq!(
+        meta2
+            .get(&child_file.display().to_string())
+            .expect("дочерний сохранён")
+            .hash,
+        child_hash_before,
+        "выключенный дочерний файл не переиндексирован"
+    );
+    assert!(!meta2.contains_key(&added_child2.display().to_string()));
+    assert_ne!(
+        meta2.get(&parent_key).expect("родитель обновлён").hash,
+        root_after_first,
+        "активный родительский файл обновляется"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

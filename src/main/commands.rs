@@ -584,6 +584,25 @@ pub(super) fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+fn readd_preserved_docs(documents: &mut Vec<Document>, preserved: Vec<Document>) {
+    if preserved.is_empty() {
+        return;
+    }
+    let existing: std::collections::HashSet<String> =
+        documents.iter().map(|doc| doc.path.clone()).collect();
+    let before = documents.len();
+    documents.extend(
+        preserved
+            .into_iter()
+            .filter(|doc| !existing.contains(&doc.path)),
+    );
+    if documents.len() != before {
+        for (id, doc) in documents.iter_mut().enumerate() {
+            doc.id = id as u64;
+        }
+    }
+}
+
 /// Следит за изменениями файлов и инкрементально обновляет индекс.
 pub(super) fn run_watch(
     paths: &[String],
@@ -615,8 +634,17 @@ pub(super) fn run_watch(
         .ok_or("индекс занят другим процессом (index/GUI уже пишет)")?;
 
     let mut documents = storage::load_for_update(dir)?;
-    let report = indexer::scan_incremental(&config, &documents);
+    let preserved_initial: Vec<Document> = documents
+        .iter()
+        .filter(|doc| storage::path_is_preserved(&doc.path, &active, &disabled))
+        .cloned()
+        .collect();
+    let mut report = indexer::scan_incremental(&config, &documents);
+    report
+        .documents
+        .retain(|doc| !storage::path_is_preserved(&doc.path, &active, &disabled));
     documents = storage::merge_scanned(report.documents, documents);
+    readd_preserved_docs(&mut documents, preserved_initial);
     storage::save(dir, &documents)?;
     // Снимок сразу после стартового скана: `search`/`serve` не будут пересобирать индекс.
     if !poiskovik::search::tantivy_engine::enabled() {
@@ -650,13 +678,28 @@ pub(super) fn run_watch(
                 while let Ok(Ok(e)) = rx.try_recv() {
                     changed.extend(e.paths);
                 }
+                let changed: Vec<PathBuf> = changed
+                    .into_iter()
+                    .filter(|path| {
+                        !storage::path_is_preserved(&path.to_string_lossy(), &active, &disabled)
+                    })
+                    .collect();
+                if changed.is_empty() {
+                    continue;
+                }
 
+                let preserved_now: Vec<Document> = documents
+                    .iter()
+                    .filter(|doc| storage::path_is_preserved(&doc.path, &active, &disabled))
+                    .cloned()
+                    .collect();
                 let mut reread = 0usize;
                 let mut removed = 0usize;
                 for path in changed {
                     let path_string = path.to_string_lossy().into_owned();
                     if path.is_dir() {
-                        let report = indexer::scan(&ScanConfig::with_defaults(vec![path.clone()]));
+                        let mut report =
+                            indexer::scan(&ScanConfig::with_defaults(vec![path.clone()]));
                         if report.errors > 0 {
                             eprintln!(
                                 "watch: {} ошибок в {path_string}, каталог пропущен",
@@ -664,14 +707,21 @@ pub(super) fn run_watch(
                             );
                             continue;
                         }
+                        report.documents.retain(|doc| {
+                            !storage::path_is_preserved(&doc.path, &active, &disabled)
+                        });
                         reread += report.documents.len();
                         replace_dir_docs(&mut documents, &path_string, report.documents);
                     } else if path.is_file() {
-                        let report = indexer::scan(&ScanConfig::with_defaults(vec![path.clone()]));
+                        let mut report =
+                            indexer::scan(&ScanConfig::with_defaults(vec![path.clone()]));
                         if report.errors > 0 {
                             eprintln!("watch: ошибка чтения {path_string}, пропущено");
                             continue;
                         }
+                        report.documents.retain(|doc| {
+                            !storage::path_is_preserved(&doc.path, &active, &disabled)
+                        });
                         reread += report.documents.len();
                         replace_file_docs(&mut documents, &path_string, report.documents);
                     } else {
@@ -680,11 +730,21 @@ pub(super) fn run_watch(
                         removed += 1;
                     }
                 }
+                readd_preserved_docs(&mut documents, preserved_now);
 
                 // Раз в FULL_SYNC — полная сверка (удалённые файлы, пропущенные события).
                 if last_full.elapsed() > FULL_SYNC {
-                    let report = indexer::scan_incremental(&config, &documents);
+                    let preserved_full: Vec<Document> = documents
+                        .iter()
+                        .filter(|doc| storage::path_is_preserved(&doc.path, &active, &disabled))
+                        .cloned()
+                        .collect();
+                    let mut report = indexer::scan_incremental(&config, &documents);
+                    report
+                        .documents
+                        .retain(|doc| !storage::path_is_preserved(&doc.path, &active, &disabled));
                     documents = storage::merge_scanned(report.documents, documents);
+                    readd_preserved_docs(&mut documents, preserved_full);
                     last_full = std::time::Instant::now();
                     println!("watch: полная сверка индекса");
                 }
@@ -744,8 +804,11 @@ pub(super) fn run_watch_streaming(
     storage::save_settings(dir, &settings)?;
     println!("Начальный индекс: {} документов", summary.documents);
 
-    let mut worker =
-        poiskovik::indexer::incremental::IncrementalWorker::new(dir.to_path_buf(), active.clone());
+    let mut worker = poiskovik::indexer::incremental::IncrementalWorker::new_with_disabled(
+        dir.to_path_buf(),
+        active.clone(),
+        disabled.clone(),
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);

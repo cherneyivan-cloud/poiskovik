@@ -57,7 +57,7 @@ pub(super) fn index_folders_preserving(
 
     // Обход дерева — самая долгая часть на сетевом диске. Список прерванного скана
     // сохраняем, чтобы следующий запуск не начинал обход с нуля.
-    let files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
+    let mut files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
         Some(files) => {
             poiskovik::mem::debug(&format!(
                 "gui: список скана из кэша, {} файлов",
@@ -79,6 +79,13 @@ pub(super) fn index_folders_preserving(
             crawl.files
         }
     };
+    // Выключенные корни (в том числе вложенные в активные) не пересканируем.
+    if !preserve_roots.is_empty() {
+        files.retain(|p| {
+            let text = p.to_string_lossy();
+            !storage::path_is_preserved(&text, roots, preserve_roots)
+        });
+    }
 
     // Разбор: каждый готовый кусок сразу дописываем в журнал. Полный index.bin
     // на каждом шаге переписывать нельзя — на 5 млн файлов это гигабайты, и
@@ -113,11 +120,7 @@ pub(super) fn index_folders_preserving(
     } else {
         previous
             .iter()
-            .filter(|doc| {
-                preserve_roots
-                    .iter()
-                    .any(|keep| storage::root_covers(keep, &doc.path))
-            })
+            .filter(|doc| storage::path_is_preserved(&doc.path, roots, preserve_roots))
             .cloned()
             .collect()
     };

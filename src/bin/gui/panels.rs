@@ -482,6 +482,10 @@ impl App {
                                                 kept.push(line.to_string());
                                             }
                                             self.settings_text = kept.join("\n");
+                                            let key = storage::root_key(root);
+                                            self.disabled_roots.retain(|r| {
+                                                storage::root_key(r) != key
+                                            });
                                         }
                                         let toggle = ui
                                             .checkbox(&mut enabled, "обновлять")
@@ -490,9 +494,10 @@ impl App {
                                             );
                                         if toggle.changed() {
                                             let norm = storage::normalize_root_path(root);
+                                            let key = storage::root_key(&norm);
                                             if enabled {
                                                 self.disabled_roots.retain(|r| {
-                                                    !storage::root_covers(r, &norm)
+                                                    storage::root_key(r) != key
                                                 });
                                             } else if !storage::root_is_disabled(
                                                 &self.disabled_roots,
@@ -580,8 +585,9 @@ impl App {
                             let path = storage::normalize_root_path(
                                 &folder.display().to_string(),
                             );
+                            let path_key = storage::root_key(&path);
                             let already = path.is_empty()
-                                || roots.iter().any(|r| storage::root_covers(r, &path));
+                                || roots.iter().any(|r| storage::root_key(r) == path_key);
                             if !already {
                                 if !self.settings_text.trim().is_empty() {
                                     self.settings_text.push('\n');
@@ -589,7 +595,7 @@ impl App {
                                 self.settings_text.push_str(&path);
                             } else {
                                 self.status =
-                                    "Папка уже добавлена или входит в уже добавленную".to_string();
+                                    "Папка уже добавлена в список.".to_string();
                             }
                         }
                         if ui.button("Изменить список").clicked() {

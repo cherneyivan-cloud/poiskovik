@@ -103,14 +103,26 @@ struct CachedState {
 pub struct IncrementalWorker {
     dir: PathBuf,
     roots: Vec<String>,
+    disabled_roots: Vec<String>,
     cached: Option<CachedState>,
 }
 
 impl IncrementalWorker {
     pub fn new(dir: PathBuf, roots: Vec<String>) -> Self {
+        Self::new_with_disabled(dir, roots, Vec::new())
+    }
+
+    /// Вотчер с выключенными из обновления корнями: события внутри них
+    /// игнорируются, в том числе при обходе родительского каталога.
+    pub fn new_with_disabled(
+        dir: PathBuf,
+        roots: Vec<String>,
+        disabled_roots: Vec<String>,
+    ) -> Self {
         Self {
             dir,
             roots,
+            disabled_roots,
             cached: None,
         }
     }
@@ -122,7 +134,14 @@ impl IncrementalWorker {
         changed: &[PathBuf],
         cancel: Option<&AtomicBool>,
     ) -> Result<ApplyOutcome, String> {
-        apply_impl(&self.dir, &self.roots, changed, cancel, &mut self.cached)
+        apply_impl(
+            &self.dir,
+            &self.roots,
+            &self.disabled_roots,
+            changed,
+            cancel,
+            &mut self.cached,
+        )
     }
 }
 
@@ -146,12 +165,13 @@ pub fn apply_changes(
     cancel: Option<&AtomicBool>,
 ) -> Result<ApplyOutcome, String> {
     let mut cached = None;
-    apply_impl(dir, roots, changed, cancel, &mut cached)
+    apply_impl(dir, roots, &[], changed, cancel, &mut cached)
 }
 
 fn apply_impl(
     dir: &Path,
     roots: &[String],
+    disabled_roots: &[String],
     changed: &[PathBuf],
     cancel: Option<&AtomicBool>,
     cached: &mut Option<CachedState>,
@@ -159,6 +179,7 @@ fn apply_impl(
     if changed.is_empty() {
         return Ok(ApplyOutcome::Applied(ChangeSummary::default()));
     }
+    let is_preserved = |path: &str| storage::path_is_preserved(path, roots, disabled_roots);
     let lock = storage::IndexLock::try_acquire(dir).map_err(|e| e.to_string())?;
     let Some(_lock) = lock else {
         return Ok(ApplyOutcome::Busy);
@@ -203,6 +224,9 @@ fn apply_impl(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
+        if is_preserved(&raw.to_string_lossy()) {
+            continue;
+        }
         match std::fs::metadata(raw) {
             Ok(m) if m.is_dir() => {
                 let (files, _, _) = indexer::crawl::collect_files_controlled(
@@ -227,11 +251,12 @@ fn apply_impl(
     }
     files_to_process.sort();
     files_to_process.dedup();
+    files_to_process.retain(|p| !is_preserved(&p.to_string_lossy()));
 
     for target in &paths_to_remove {
         let keys: Vec<String> = meta
             .keys()
-            .filter(|k| matches_removed(k, target))
+            .filter(|k| matches_removed(k, target) && !is_preserved(k))
             .cloned()
             .collect();
         for k in keys {
@@ -242,7 +267,7 @@ fn apply_impl(
         }
         let old_containers: Vec<String> = containers
             .keys()
-            .filter(|k| matches_removed(k, target))
+            .filter(|k| matches_removed(k, target) && !is_preserved(k))
             .cloned()
             .collect();
         for k in old_containers {
@@ -515,6 +540,69 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&index_dir);
+    }
+
+    #[test]
+    fn incremental_worker_ignores_disabled_nested_root() {
+        let parent = temp_dir("nested_parent");
+        let child = parent.join("child");
+        let index_dir = temp_dir("nested_index");
+        std::fs::create_dir_all(&child).unwrap();
+        let parent_file = parent.join("root.txt");
+        let child_file = child.join("child.txt");
+        std::fs::write(&parent_file, "родительский текст").unwrap();
+        std::fs::write(&child_file, "дочерний текст").unwrap();
+        let child_s = child_file.to_string_lossy().into_owned();
+        // Начальное состояние: оба файла в индексе (без выключенных корней).
+        let out = apply_changes(
+            &index_dir,
+            &[parent.to_string_lossy().into_owned()],
+            &[parent_file.clone(), child_file.clone()],
+            None,
+        )
+        .unwrap();
+        let ApplyOutcome::Applied(sum) = out else {
+            panic!("ожидалось Applied");
+        };
+        assert_eq!(sum.updated_docs, 2);
+        let old_child_hash = storage::load_docs_meta(&index_dir)
+            .get(&child_s)
+            .unwrap()
+            .hash;
+
+        // Меняем оба файла, но дочерний корень выключен.
+        std::fs::write(&parent_file, "родительский текст обновлён").unwrap();
+        std::fs::write(&child_file, "дочерний текст обновлён").unwrap();
+        let mut worker = IncrementalWorker::new_with_disabled(
+            index_dir.clone(),
+            vec![parent.to_string_lossy().into_owned()],
+            vec![child.to_string_lossy().into_owned()],
+        );
+        let out = worker
+            .apply(&[parent_file.clone(), child_file.clone()], None)
+            .unwrap();
+        let ApplyOutcome::Applied(sum) = out else {
+            panic!("ожидалось Applied");
+        };
+        assert_eq!(sum.updated_files, 1);
+        let meta = storage::load_docs_meta(&index_dir);
+        assert_eq!(
+            meta.get(&child_s).unwrap().hash,
+            old_child_hash,
+            "выключенный вложенный корень не обновляется"
+        );
+        assert_eq!(meta.len(), 2);
+
+        // Удаление выключенного файла не убирает его из индекса.
+        std::fs::remove_file(&child_file).unwrap();
+        let out = worker.apply(&[child_file], None).unwrap();
+        let ApplyOutcome::Applied(sum) = out else {
+            panic!("ожидалось Applied");
+        };
+        assert_eq!(sum.removed, 0);
+        assert!(storage::load_docs_meta(&index_dir).contains_key(&child_s));
+        let _ = std::fs::remove_dir_all(&parent);
         let _ = std::fs::remove_dir_all(&index_dir);
     }
 }

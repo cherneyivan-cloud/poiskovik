@@ -1,6 +1,6 @@
 [package]
 name = "poiskovik"
-version = "0.2.40"
+version = "0.2.41"
 edition = "2024"
 description = "Rust-аналог Google Desktop Search: локальный поиск по файлам диска (CLI + трей)"
 license = "MIT"

@@ -59,23 +59,48 @@ impl Default for Settings {
     }
 }
 
-/// Папка выключена из обновления: совпадает с одним из `disabled_roots`
-/// или вложена в выключенную папку.
+/// Корень выключен из обновления: сравниваем именно этот корень, без
+/// наследования вложенным папкам — вложенные корни отключаются независимо.
 pub fn root_is_disabled(disabled: &[String], root: &str) -> bool {
-    let disabled = dedupe_roots(disabled);
-    disabled.iter().any(|d| root_covers(d, root))
+    let key = root_key(root);
+    !key.is_empty() && disabled.iter().any(|d| root_key(d) == key)
 }
 
 /// Активные (обновляемые) корни: настройки минус выключенные папки.
 ///
-/// Документы выключенных папок остаются в индексе, но не пересканируются
-/// и не удаляются как пропавшие (см. `streaming::index_folders_streaming_preserving`).
+/// Сравнение точное: выключение родительской папки не выключает отдельно
+/// настроенный вложенный корень. Документы выключенных папок остаются в
+/// индексе, но не пересканируются и не удаляются как пропавшие (см.
+/// `streaming::index_folders_streaming_preserving`).
 pub fn active_roots(roots: &[String], disabled: &[String]) -> Vec<String> {
-    let disabled = dedupe_roots(disabled);
     dedupe_roots(roots)
         .into_iter()
-        .filter(|root| !disabled.iter().any(|d| root_covers(d, root)))
+        .filter(|root| !root_is_disabled(disabled, root))
         .collect()
+}
+
+fn deepest_covering_root_len(roots: &[String], path: &str) -> Option<usize> {
+    roots
+        .iter()
+        .filter(|root| root_covers(root, path))
+        .map(|root| root_key(root).len())
+        .max()
+}
+
+/// Путь относится к выключенной из обновления папке.
+///
+/// Учитывает вложенность: если внутри выключенного родителя отдельно включён
+/// дочерний корень, файлы дочернего корня обновляются, а остальное содержимое
+/// выключенного родителя сохраняется как есть. Если внутри активного родителя
+/// выключен дочерний корень, его файлы не обновляются и сохраняются в индексе.
+pub fn path_is_preserved(path: &str, active_roots: &[String], disabled_roots: &[String]) -> bool {
+    let Some(disabled_len) = deepest_covering_root_len(disabled_roots, path) else {
+        return false;
+    };
+    match deepest_covering_root_len(active_roots, path) {
+        Some(active_len) => disabled_len > active_len,
+        None => true,
+    }
 }
 
 /// Время изменения `settings.json` (`None` — файла нет). Для кэша настроек в веб-сервере.

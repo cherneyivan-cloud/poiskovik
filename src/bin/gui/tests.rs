@@ -315,6 +315,7 @@ fn watcher_applies_new_file_incrementally() {
     let handle = std::thread::spawn(move || {
         watcher::watcher_thread(
             thread_roots,
+            Vec::new(),
             thread_index,
             tx,
             egui::Context::default(),

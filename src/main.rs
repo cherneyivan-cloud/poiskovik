@@ -385,14 +385,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 previous
                     .iter()
-                    .filter(|doc| {
-                        disabled
-                            .iter()
-                            .any(|keep| storage::root_covers(keep, &doc.path))
-                    })
+                    .filter(|doc| storage::path_is_preserved(&doc.path, &paths, &disabled))
                     .cloned()
                     .collect()
             };
+            let mut report = report;
+            // Вложенные выключенные корни внутри активного не трогаем даже
+            // в legacy-ветке: их документы остаются из прошлого снимка.
+            report
+                .documents
+                .retain(|doc| !storage::path_is_preserved(&doc.path, &paths, &disabled));
             let mut documents = storage::merge_scanned(report.documents, previous);
             if !preserved.is_empty() {
                 let existing: std::collections::HashSet<String> =

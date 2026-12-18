@@ -459,6 +459,7 @@ impl App {
         }
         self.watcher = Some(watcher::spawn(
             roots,
+            storage::dedupe_roots(&settings.disabled_roots),
             index_dir,
             self.job_tx.clone(),
             self.egui_ctx.clone(),

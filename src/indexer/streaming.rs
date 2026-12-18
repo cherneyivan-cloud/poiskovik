@@ -168,13 +168,13 @@ pub fn index_folders_streaming_preserving(
             crawl.files
         }
     };
-    // Если выключенная папка вложена в активный корень — не обновляем её файлы.
+    // Если выключенная папка вложена в активный корень (или наоборот, внутри
+    // выключенного родителя включён дочерний корень) — не обновляем файлы,
+    // которые по самой специфичной настройке относятся к выключенному корню.
     if !preserved.is_empty() {
         files.retain(|p| {
             let text = p.to_string_lossy();
-            !preserved
-                .iter()
-                .any(|keep| storage::root_covers(keep, &text))
+            !storage::path_is_preserved(&text, roots, &preserved)
         });
     }
     let files = files;
@@ -390,10 +390,7 @@ pub fn index_folders_streaming_preserving(
             continue;
         }
         let path_text = path.to_string_lossy();
-        if preserved
-            .iter()
-            .any(|keep| storage::root_covers(keep, &path_text))
-        {
+        if storage::path_is_preserved(&path_text, roots, &preserved) {
             continue;
         }
         let mut keep = false;
@@ -422,8 +419,7 @@ pub fn index_folders_streaming_preserving(
     let stale_containers: Vec<String> = containers
         .keys()
         .filter(|c| {
-            !preserved.iter().any(|keep| storage::root_covers(keep, c))
-                && !active_file(Path::new(c.as_str()))
+            !storage::path_is_preserved(c, roots, &preserved) && !active_file(Path::new(c.as_str()))
         })
         .cloned()
         .collect();

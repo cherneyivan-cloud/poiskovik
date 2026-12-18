@@ -18,6 +18,7 @@ impl Drop for WatcherHandle {
 /// Запускает поток вотчера для `roots` и возвращает управление им.
 pub(super) fn spawn(
     roots: Vec<String>,
+    disabled_roots: Vec<String>,
     index_dir: std::path::PathBuf,
     tx: std::sync::mpsc::Sender<Job>,
     egui_ctx: egui::Context,
@@ -25,7 +26,7 @@ pub(super) fn spawn(
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_thread = std::sync::Arc::clone(&stop);
     std::thread::spawn(move || {
-        watcher_thread(roots, index_dir, tx, egui_ctx, stop_thread);
+        watcher_thread(roots, disabled_roots, index_dir, tx, egui_ctx, stop_thread);
     });
     WatcherHandle { stop }
 }
@@ -46,6 +47,7 @@ fn is_ignored_watch_path(path: &std::path::Path, index_dir: &std::path::Path) ->
 /// → `Job::IndexUpdated` (GUI перечитывает движок и обновляет выдачу).
 pub(super) fn watcher_thread(
     roots: Vec<String>,
+    disabled_roots: Vec<String>,
     index_dir: std::path::PathBuf,
     tx: std::sync::mpsc::Sender<Job>,
     egui_ctx: egui::Context,
@@ -57,6 +59,7 @@ pub(super) fn watcher_thread(
 
     // Повторно добавленный путь не должен вешать второй watcher на тот же корень.
     let roots = poiskovik::storage::dedupe_roots(&roots);
+    let disabled_roots = poiskovik::storage::dedupe_roots(&disabled_roots);
 
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = match notify::recommended_watcher(move |res| {
@@ -74,8 +77,11 @@ pub(super) fn watcher_thread(
             eprintln!("watch: не удалось следить за {root}: {e}");
         }
     }
-    let mut worker =
-        poiskovik::indexer::incremental::IncrementalWorker::new(index_dir.clone(), roots);
+    let mut worker = poiskovik::indexer::incremental::IncrementalWorker::new_with_disabled(
+        index_dir.clone(),
+        roots.clone(),
+        disabled_roots.clone(),
+    );
     let debounce = Duration::from_millis(400);
     let mut pending: std::collections::BTreeSet<std::path::PathBuf> =
         std::collections::BTreeSet::new();
@@ -95,6 +101,13 @@ pub(super) fn watcher_thread(
                 let mut added = false;
                 for path in event.paths {
                     if is_ignored_watch_path(&path, &index_dir) {
+                        continue;
+                    }
+                    if poiskovik::storage::path_is_preserved(
+                        &path.to_string_lossy(),
+                        &roots,
+                        &disabled_roots,
+                    ) {
                         continue;
                     }
                     pending.insert(path);
