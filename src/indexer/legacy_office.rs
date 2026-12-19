@@ -9,10 +9,12 @@
 //! поиск по содержимому становится заметно лучше, чем только имя файла.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use cfb::CompoundFile;
+use cfb::{CompoundFile, Stream};
+
+use crate::indexer::parsers::{CP1251_HIGH, CP1252_HIGH, decode_single_byte};
 
 /// Читает поток контейнера по первому подходящему имени.
 fn read_stream(path: &Path, names: &[&str]) -> Option<Vec<u8>> {
@@ -137,8 +139,223 @@ fn walk_ppt_records(buf: &[u8], start: usize, end: usize, depth: usize, out: &mu
 }
 
 /// Текст `.doc`: эвристика — последовательности печатных символов в UTF-16LE и ASCII.
+/// Максимальный размер WordDocument-потока для эвристического fallback без FIB
+/// (старые/синтетические файлы). Настоящие .doc разбираются по таблице кусков.
+const DOC_FALLBACK_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+fn open_named_stream(comp: &mut CompoundFile<File>, names: &[&str]) -> Option<Stream<File>> {
+    for name in names {
+        let candidates = [name.to_string(), format!("/{name}")];
+        for candidate in candidates {
+            if let Ok(stream) = comp.open_stream(&candidate) {
+                return Some(stream);
+            }
+        }
+    }
+    None
+}
+
+struct DocPiece {
+    offset: u64,
+    compressed: bool,
+    chars: usize,
+}
+
+fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off + 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Разбирает CLX из табличного потока Word: Prc-записи пропускаются, из Pcdt
+/// достаётся PlcPcd (CP-массив + дескрипторы кусков текста).
+fn parse_doc_clx(clx: &[u8]) -> Option<Vec<DocPiece>> {
+    let mut pos = 0usize;
+    loop {
+        let tag = *clx.get(pos)?;
+        match tag {
+            0x01 => {
+                let cb = read_u16_le(clx, pos + 1)? as usize;
+                pos = pos.checked_add(3)?.checked_add(cb)?;
+                if pos > clx.len() {
+                    return None;
+                }
+            }
+            0x02 => {
+                let lcb = read_u32_le(clx, pos + 1)? as usize;
+                let start = pos.checked_add(5)?;
+                let end = start.checked_add(lcb)?;
+                if lcb < 4 || end > clx.len() {
+                    return None;
+                }
+                let plc = &clx[start..end];
+                if !(plc.len() - 4).is_multiple_of(12) {
+                    return None;
+                }
+                let n = (plc.len() - 4) / 12;
+                let pcd_base = 4 * (n + 1);
+                let mut pieces = Vec::with_capacity(n);
+                for i in 0..n {
+                    let cp_start = read_u32_le(plc, i * 4)?;
+                    let cp_end = read_u32_le(plc, (i + 1) * 4)?;
+                    if cp_end <= cp_start {
+                        continue;
+                    }
+                    let pcd = plc.get(pcd_base + i * 8..pcd_base + i * 8 + 8)?;
+                    let fc_raw = read_u32_le(pcd, 2)?;
+                    let compressed = fc_raw & 0x4000_0000 != 0;
+                    let fc = fc_raw & 0x3FFF_FFFF;
+                    let offset = if compressed {
+                        u64::from(fc / 2)
+                    } else {
+                        u64::from(fc)
+                    };
+                    pieces.push(DocPiece {
+                        offset,
+                        compressed,
+                        chars: (cp_end - cp_start) as usize,
+                    });
+                }
+                return Some(pieces);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn decode_legacy_ansi(bytes: &[u8]) -> String {
+    let high = bytes.iter().filter(|b| **b >= 0x80).count();
+    if high == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let cp1251 = decode_single_byte(bytes, &CP1251_HIGH);
+    let cyrillic = cp1251
+        .chars()
+        .filter(|c| ('\u{0400}'..='\u{04FF}').contains(c))
+        .count();
+    if cyrillic + 1 >= high {
+        cp1251
+    } else {
+        decode_single_byte(bytes, &CP1252_HIGH)
+    }
+}
+
+fn normalize_doc_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\r' | '\u{000b}' | '\u{000c}' => out.push('\n'),
+            '\u{0007}' => out.push('\t'),
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Достаёт текст .doc по FIB и CLX (таблица кусков Word 97+). Читает только
+/// служебные поля и сами куски текста, не загружая поток с картинками целиком.
+fn read_doc_from_fib(comp: &mut CompoundFile<File>) -> Option<String> {
+    let mut wd = open_named_stream(comp, &["WordDocument"])?;
+    let wd_len = wd.seek(SeekFrom::End(0)).ok()?;
+    if wd_len < 64 {
+        return None;
+    }
+    wd.seek(SeekFrom::Start(0)).ok()?;
+    let header_len = wd_len.min(8192) as usize;
+    let mut fib = vec![0u8; header_len];
+    wd.read_exact(&mut fib).ok()?;
+    if read_u16_le(&fib, 0)? != 0xA5EC {
+        return None;
+    }
+    let csw = read_u16_le(&fib, 32)? as usize;
+    let off_cslw = 34usize.checked_add(csw.checked_mul(2)?)?;
+    let cslw = read_u16_le(&fib, off_cslw)? as usize;
+    let off_cb = off_cslw.checked_add(2)?.checked_add(cslw.checked_mul(4)?)?;
+    let cb_rg_fc_lcb = read_u16_le(&fib, off_cb)? as usize;
+    let off_pairs = off_cb.checked_add(2)?;
+    // fcClx/lcbClx — 34-я пара (индекс 33) в FibRgFcLcb97.
+    if cb_rg_fc_lcb <= 33 {
+        return None;
+    }
+    let off_clx = off_pairs.checked_add(33 * 8)?;
+    let fc_clx = read_u32_le(&fib, off_clx)? as u64;
+    let lcb_clx = read_u32_le(&fib, off_clx + 4)? as usize;
+    if lcb_clx == 0 {
+        return None;
+    }
+    let flags = read_u16_le(&fib, 10)?;
+    let table_name = if flags & 0x0200 != 0 {
+        "1Table"
+    } else {
+        "0Table"
+    };
+    let pieces = {
+        let mut table = open_named_stream(comp, &[table_name])?;
+        let len = table.seek(SeekFrom::End(0)).ok()?;
+        if fc_clx.checked_add(lcb_clx as u64)? > len {
+            return None;
+        }
+        table.seek(SeekFrom::Start(fc_clx)).ok()?;
+        let mut clx = vec![0u8; lcb_clx];
+        table.read_exact(&mut clx).ok()?;
+        parse_doc_clx(&clx)?
+    };
+    let mut out = String::new();
+    let mut reads = 0usize;
+    for piece in pieces {
+        let byte_len = if piece.compressed {
+            piece.chars
+        } else {
+            piece.chars.checked_mul(2)?
+        };
+        if piece.offset.checked_add(byte_len as u64)? > wd_len {
+            continue;
+        }
+        wd.seek(SeekFrom::Start(piece.offset)).ok()?;
+        let mut raw = vec![0u8; byte_len];
+        wd.read_exact(&mut raw).ok()?;
+        let text = if piece.compressed {
+            decode_legacy_ansi(&raw)
+        } else {
+            decode_utf16(&raw, true)
+        };
+        out.push_str(&text);
+        reads += 1;
+    }
+    if reads == 0 {
+        return None;
+    }
+    let out = normalize_doc_text(&out);
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Текст `.doc`: Word 97+ разбирается по FIB/CLX; для старых/синтетических
+/// потоков без FIB остаётся ограниченный эвристический разбор (чтобы не
+/// вытаскивать мегабайты «текста» из двоичных картинок и вложений).
 pub fn read_doc(path: &Path) -> Option<String> {
-    let data = read_stream(path, &["WordDocument"])?;
+    let file = File::open(path).ok()?;
+    let mut comp = CompoundFile::open(file).ok()?;
+    if let Some(text) = read_doc_from_fib(&mut comp) {
+        return Some(text);
+    }
+    let mut wd = open_named_stream(&mut comp, &["WordDocument"])?;
+    let len = wd.seek(SeekFrom::End(0)).ok()?;
+    if len > DOC_FALLBACK_MAX_BYTES {
+        return None;
+    }
+    wd.seek(SeekFrom::Start(0)).ok()?;
+    let mut data = Vec::with_capacity(len as usize);
+    wd.read_to_end(&mut data).ok()?;
     let mut parts: Vec<String> = Vec::new();
     collect_utf16_runs(&data, &mut parts);
     collect_ascii_runs(&data, &mut parts);
@@ -346,6 +563,90 @@ mod tests {
         write_cfb(&path, "PowerPoint Document", &rec);
         let found = read_ppt(&path).expect("ppt");
         assert!(found.contains("zebrappt"), "текст: {found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_fib_piece_table_extracts_only_text_pieces() {
+        let dir = std::env::temp_dir().join("poiskovik_doc_fib_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("real.doc");
+
+        // WordDocument: FIB (wIdent/nFib + FibRgFcLcb97 с fcClx на 34-й паре).
+        let mut wd = vec![0u8; 1024];
+        wd[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        wd[2..4].copy_from_slice(&0x00C1u16.to_le_bytes());
+        wd[10..12].copy_from_slice(&0x0200u16.to_le_bytes()); // 1Table
+        wd[32..34].copy_from_slice(&14u16.to_le_bytes()); // csw
+        wd[62..64].copy_from_slice(&22u16.to_le_bytes()); // cslw
+        wd[152..154].copy_from_slice(&93u16.to_le_bytes()); // cbRgFcLcb
+        let off_clx = 154 + 33 * 8;
+
+        // Текст 1: UTF-16LE "Hello " по смещению 1024.
+        let p1 = "Hello ";
+        let p1_bytes: Vec<u8> = p1.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let off1 = wd.len() as u32;
+        wd.extend_from_slice(&p1_bytes);
+        // Текст 2: сжатый ANSI CP1251 "мир" по смещению 2048.
+        wd.resize(2048, 0);
+        let off2 = wd.len() as u32;
+        wd.extend_from_slice(&[0xEC, 0xE8, 0xF0]);
+        // Мусор/картинка: двоичные данные, похожие на текст (не должны попасть).
+        wd.resize(8192, 0);
+        for (k, b) in wd[4096..8192].iter_mut().enumerate() {
+            *b = b'A' + ((k + 4096) % 26) as u8;
+        }
+
+        let n = 2usize;
+        let mut plc = Vec::new();
+        for cp in [
+            0u32,
+            p1.chars().count() as u32,
+            (p1.chars().count() + 3) as u32,
+        ] {
+            plc.extend_from_slice(&cp.to_le_bytes());
+        }
+        // PCD1: fc=off1 (несжатый), PCD2: fcCompressed = (off2 << 1)|0x40000000.
+        plc.extend_from_slice(&[0, 0]);
+        plc.extend_from_slice(&off1.to_le_bytes());
+        plc.extend_from_slice(&[0, 0]);
+        plc.extend_from_slice(&[0, 0]);
+        plc.extend_from_slice(&((off2 << 1) | 0x4000_0000).to_le_bytes());
+        plc.extend_from_slice(&[0, 0]);
+        assert_eq!(plc.len(), 4 * (n + 1) + 8 * n);
+
+        // CLX: Prc (пропускается) + Pcdt.
+        let mut clx = vec![0x01, 2, 0, 0xAA, 0xBB];
+        clx.push(0x02);
+        clx.extend_from_slice(&(plc.len() as u32).to_le_bytes());
+        clx.extend_from_slice(&plc);
+        let fc_clx = 17u32;
+        let mut table = vec![0u8; fc_clx as usize];
+        table.extend_from_slice(&clx);
+        wd[off_clx..off_clx + 4].copy_from_slice(&fc_clx.to_le_bytes());
+        wd[off_clx + 4..off_clx + 8].copy_from_slice(&(clx.len() as u32).to_le_bytes());
+
+        {
+            let file = File::create(&path).unwrap();
+            let mut comp = CompoundFile::create(file).unwrap();
+            {
+                let mut s = comp.create_stream("/WordDocument").unwrap();
+                s.write_all(&wd).unwrap();
+            }
+            {
+                let mut s = comp.create_stream("/1Table").unwrap();
+                s.write_all(&table).unwrap();
+            }
+            comp.flush().unwrap();
+        }
+        let text = read_doc(&path).expect("doc");
+        assert!(text.contains("Hello"), "текст: {text}");
+        assert!(text.contains("мир"), "текст: {text}");
+        assert!(
+            !text.contains("ABCDEFGHIJKLMNOP"),
+            "мусор не должен попасть: {text}"
+        );
+        assert!(text.len() < 64, "лишний мусор: {text:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

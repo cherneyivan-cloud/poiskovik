@@ -1,6 +1,8 @@
 //! Офисные документы и архивы: DOCX/XLSX/PPTX/ODF/FB2/EPUB, legacy Office,
 //! RTF, iCalendar/vCard, извлечение XML-текста и кодовые страницы.
 
+use std::fs::File;
+
 use super::*;
 
 /// DOCX — это zip с `word/document.xml` (текст) и `docProps/core.xml` (метаданные).
@@ -87,15 +89,14 @@ pub(super) fn zip_names<R: Read + std::io::Seek>(zip: &zip::ZipArchive<R>) -> Ve
 }
 
 /// Открывает zip-контейнер Office (docx/xlsx/pptx) из файла.
-pub(super) fn open_zip(
-    path: &Path,
-    size: u64,
-) -> Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>> {
+pub(super) fn open_zip(path: &Path, size: u64) -> Option<zip::ZipArchive<File>> {
     if size > max_content_bytes() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()
+    // Файл открывается потоково: огромные архивы (сотни МБ — гигабайты) не
+    // копируются целиком в память; zip читает центральный каталог и нужные записи.
+    let file = File::open(path).ok()?;
+    zip::ZipArchive::new(file).ok()
 }
 
 /// XLSX: текстовые ячейки — из `sharedStrings.xml`, числовые значения — из листов.
@@ -742,7 +743,7 @@ pub(super) fn decode_codepage(bytes: &[u8], codepage: u16) -> String {
 
 /// Декодирует однобайтовую кодировку: ASCII как есть, старшие байты — по таблице
 /// (128 символов для 0x80..=0xFF).
-pub(super) fn decode_single_byte(bytes: &[u8], high: &[char; 128]) -> String {
+pub(crate) fn decode_single_byte(bytes: &[u8], high: &[char; 128]) -> String {
     let mut s = String::with_capacity(bytes.len());
     for &b in bytes {
         if b < 0x80 {
@@ -755,7 +756,7 @@ pub(super) fn decode_single_byte(bytes: &[u8], high: &[char; 128]) -> String {
 }
 
 /// CP1252 (Windows-1252), 0x80..=0xFF.
-pub(super) const CP1252_HIGH: [char; 128] = [
+pub(crate) const CP1252_HIGH: [char; 128] = [
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
     '\u{a0}', '¡', '¢', '£', '¤', '¥', '¦', '§', '¨', '©', 'ª', '«', '¬', '\u{ad}', '®', '¯', '°',
@@ -767,7 +768,7 @@ pub(super) const CP1252_HIGH: [char; 128] = [
 ];
 
 /// CP1251 (Windows-1251), 0x80..=0xFF: кириллица.
-pub(super) const CP1251_HIGH: [char; 128] = [
+pub(crate) const CP1251_HIGH: [char; 128] = [
     'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ', // 8x
     'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{98}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ', // 9x
     '\u{a0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{ad}', '®',

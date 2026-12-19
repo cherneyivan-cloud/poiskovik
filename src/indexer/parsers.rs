@@ -24,6 +24,7 @@ use mail::*;
 pub use mail::{parse_mail_text, read_mbox_messages};
 mod office;
 use office::*;
+pub(crate) use office::{CP1251_HIGH, CP1252_HIGH, decode_single_byte};
 pub use office::{MAX_ZIP_TEXT_ENTRIES, ZipTextEntry, read_zip_text_entries};
 
 /// Максимальный размер файла, содержимое которого извлекается (в байтах).
