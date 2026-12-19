@@ -907,6 +907,22 @@ impl App {
         std::process::exit(0);
     }
 
+    /// Показать окно из трея для пункта меню, не сбрасывая открытую панель.
+    fn show_window_from_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let _ = blocking_hook::show_window_preserve_panel();
+        }
+        #[cfg(not(windows))]
+        {
+            self.visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     /// Показать окно поиска из трея (пункт «Поиск») и поставить фокус в поле запроса.
     /// В отличие от Ctrl-Ctrl/левого клика по трею не скрывает уже открытое окно.
     fn show_search_from_tray(&mut self, ctx: &egui::Context) {
@@ -1232,8 +1248,10 @@ impl App {
             if Some(&event.id) == self.menu_search.as_ref() {
                 self.show_search_from_tray(ctx);
             } else if Some(&event.id) == self.menu_reload.as_ref() {
+                self.show_window_from_tray(ctx);
                 self.reload_async(ctx, None);
             } else if Some(&event.id) == self.menu_settings.as_ref() {
+                self.show_window_from_tray(ctx);
                 self.open_settings();
             } else if Some(&event.id) == self.menu_quit.as_ref() {
                 // Выход из трея завершает процесс сразу: окно может быть скрыто,
@@ -1433,14 +1451,6 @@ fn short_name(path: &str) -> String {
     format!("{cut}…")
 }
 
-/// Стабильный GUID иконки в трее (Windows).
-///
-/// Без GUID Windows различает значки по паре (HWND процесса, uID), поэтому
-/// после аварийного завершения/обновления в трее может остаться «мёртвая»
-/// копия, а новый запуск добавит ещё одну. С одним GUID Shell обновляет ту же
-/// запись, и в трее остаётся одна иконка «Поисковика».
-const TRAY_ICON_GUID: u128 = 0x9D5C_3A7E_1F42_4B8A_9C61_2E7F_5A8B_3D14;
-
 fn tray_disabled(no_tray: Option<&std::ffi::OsStr>) -> bool {
     let Some(value) = no_tray else {
         return false;
@@ -1486,12 +1496,33 @@ fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
     let (tray_tx, tray_rx) = std::sync::mpsc::channel();
     let tray_ctx = cc.egui_ctx.clone();
     tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+        // Скрытое окно на Windows не получает RedrawRequested от
+        // request_repaint(), поэтому левый клик обрабатываем сразу, напрямую
+        // переключая видимость окна (как это делает глобальный хоткей).
+        #[cfg(windows)]
+        if matches!(
+            event,
+            tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            }
+        ) {
+            let _ = blocking_hook::toggle_os_window();
+            tray_ctx.request_repaint();
+            return;
+        }
         let _ = tray_tx.send(event);
         tray_ctx.request_repaint();
     }));
     let (menu_tx, menu_rx) = std::sync::mpsc::channel();
     let menu_ctx = cc.egui_ctx.clone();
     tray_icon::menu::MenuEvent::set_event_handler(Some(move |event| {
+        // Пункт меню должен сработать и при скрытом окне: показываем окно
+        // (сохраняя открытую панель), чтобы eframe выполнил update() и забрал
+        // событие из menu_rx; иначе скрытое окно его не обработает.
+        #[cfg(windows)]
+        let _ = blocking_hook::show_window_preserve_panel();
         let _ = menu_tx.send(event);
         menu_ctx.request_repaint();
     }));
@@ -1508,7 +1539,12 @@ fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
     let tray = if want_tray && tray_icon_owner_available() {
         match make_tray_icon() {
             Ok(icon) => tray_icon::TrayIconBuilder::new()
-                .with_guid(TRAY_ICON_GUID)
+                // Без with_guid: tray-icon 0.26.1 проверяет результат
+                // Shell_NotifyIconGetRect только как S_OK, а при использовании
+                // GUID Windows может вернуть S_FALSE — тогда клики/меню трея
+                // полностью перестают приходить. Единственность иконки
+                // обеспечивается мьютексом владельца трея выше.
+                .with_menu_on_left_click(false)
                 .with_menu(Box::new(menu))
                 .with_tooltip("Поисковик — поиск по файлам")
                 .with_icon(icon)

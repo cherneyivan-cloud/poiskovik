@@ -39,8 +39,7 @@ fn sleep_guard_toggle_is_idempotent() {
 }
 
 #[test]
-fn tray_guid_is_stable_and_no_tray_env_is_parsed() {
-    assert_ne!(TRAY_ICON_GUID, 0, "GUID иконки трея должен быть задан");
+fn tray_no_tray_env_is_parsed() {
     assert!(!tray_disabled(None));
     assert!(!tray_disabled(Some(std::ffi::OsStr::new(""))));
     assert!(!tray_disabled(Some(std::ffi::OsStr::new("0"))));

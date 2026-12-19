@@ -6,8 +6,9 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, KBDLLHOOKSTRUCT, MSG, SW_HIDE,
-    SW_SHOW, SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, HWND_NOTOPMOST, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, MSG, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -83,6 +84,33 @@ pub fn toggle_os_window() -> bool {
     visible
 }
 
+/// Временно снимает/возвращает окно поверх всех окон.
+///
+/// Нужно на время системного диалога выбора папки: иначе always-on-top окно
+/// приложения перекрывает диалог и выбрать каталог невозможно.
+pub fn set_topmost(topmost: bool) {
+    // SAFETY: FindWindowW только читает строку; SetWindowPos меняет z-order.
+    let hwnd = unsafe { find_window() };
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Принудительно показать главное окно (пункт трея «Поиск» / повторный запуск)
 /// и запросить фокус в поле поиска.
 pub fn force_show_window() -> bool {
@@ -93,6 +121,25 @@ pub fn force_show_window() -> bool {
     }
     OS_VISIBLE.store(true, Ordering::SeqCst);
     FOCUS_PENDING.store(true, Ordering::SeqCst);
+    // SAFETY: ShowWindow/SetForegroundWindow работают с найденным главным окном.
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+    wake_ui();
+    true
+}
+
+/// Показать окно из трея, не запрашивая сброс открытой панели настроек/индекса
+/// (в отличие от хоткея/пункта «Поиск»).
+pub fn show_window_preserve_panel() -> bool {
+    // SAFETY: FindWindowW только читает строку заголовка.
+    let hwnd = unsafe { find_window() };
+    if hwnd.is_null() {
+        return false;
+    }
+    OS_VISIBLE.store(true, Ordering::SeqCst);
+    FOCUS_PENDING.store(false, Ordering::SeqCst);
     // SAFETY: ShowWindow/SetForegroundWindow работают с найденным главным окном.
     unsafe {
         ShowWindow(hwnd, SW_SHOW);

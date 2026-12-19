@@ -577,25 +577,33 @@ impl App {
                     }
 
                     ui.horizontal(|ui| {
-                        if ui.button("+ Добавить папку…").clicked()
-                            && let Some(folder) = rfd::FileDialog::new()
+                        if ui.button("+ Добавить папку…").clicked() {
+                            // Окно приложения всегда поверх всех окон; на время
+                            // системного диалога выбора папки снимаем topmost,
+                            // иначе диалог оказывается под окном настроек.
+                            #[cfg(windows)]
+                            blocking_hook::set_topmost(false);
+                            let picked = rfd::FileDialog::new()
                                 .set_title("Папка для индексирования")
-                                .pick_folder()
-                        {
-                            let path = storage::normalize_root_path(
-                                &folder.display().to_string(),
-                            );
-                            let path_key = storage::root_key(&path);
-                            let already = path.is_empty()
-                                || roots.iter().any(|r| storage::root_key(r) == path_key);
-                            if !already {
-                                if !self.settings_text.trim().is_empty() {
-                                    self.settings_text.push('\n');
+                                .pick_folder();
+                            #[cfg(windows)]
+                            blocking_hook::set_topmost(true);
+                            if let Some(folder) = picked {
+                                let path = storage::normalize_root_path(
+                                    &folder.display().to_string(),
+                                );
+                                let path_key = storage::root_key(&path);
+                                let already = path.is_empty()
+                                    || roots.iter().any(|r| storage::root_key(r) == path_key);
+                                if !already {
+                                    if !self.settings_text.trim().is_empty() {
+                                        self.settings_text.push('\n');
+                                    }
+                                    self.settings_text.push_str(&path);
+                                } else {
+                                    self.status =
+                                        "Папка уже добавлена в список.".to_string();
                                 }
-                                self.settings_text.push_str(&path);
-                            } else {
-                                self.status =
-                                    "Папка уже добавлена в список.".to_string();
                             }
                         }
                         if ui.button("Изменить список").clicked() {
