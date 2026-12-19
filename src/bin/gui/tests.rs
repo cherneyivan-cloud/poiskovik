@@ -29,6 +29,16 @@ fn second_launch_is_rejected_by_singleton_mutex() {
 }
 
 #[test]
+fn sleep_guard_toggle_is_idempotent() {
+    // Два включения/выключения подряд не должны паниковать и оставлять
+    // удержание power request после выключения.
+    assert!(set_prevent_sleep(true), "Windows должен принять запрос сна");
+    assert!(set_prevent_sleep(true));
+    assert!(set_prevent_sleep(false));
+    assert!(set_prevent_sleep(false));
+}
+
+#[test]
 fn tray_guid_is_stable_and_no_tray_env_is_parsed() {
     assert_ne!(TRAY_ICON_GUID, 0, "GUID иконки трея должен быть задан");
     assert!(!tray_disabled(None));

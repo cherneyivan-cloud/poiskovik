@@ -417,11 +417,13 @@ impl App {
         let active = storage::active_roots(&roots, &disabled);
         if active.is_empty() {
             self.pending_roots = None;
+            self.sync_sleep_guard();
             self.status =
                 "Все папки выключены из обновления — включите папку в настройках.".to_string();
             return;
         }
         self.pending_roots = Some(active);
+        self.sync_sleep_guard();
         match idle_seconds() {
             Some(idle) if idle >= idle_threshold_secs() => {
                 if let Some(roots) = self.pending_roots.take() {
@@ -475,6 +477,7 @@ impl App {
         if active.is_empty() {
             self.pending_roots = None;
             self.indexing = false;
+            self.sync_sleep_guard();
             self.status =
                 "Все папки выключены из обновления — включите папку в настройках.".to_string();
             return;
@@ -685,7 +688,11 @@ impl App {
 
     /// Включает/снимает запрет сна, если он нужен для текущей индексации.
     fn sync_sleep_guard(&mut self) {
-        let want = self.indexing && self.prevent_sleep;
+        let pending_job = self
+            .pending_roots
+            .as_ref()
+            .is_some_and(|roots| !roots.is_empty());
+        let want = (self.indexing || pending_job) && self.prevent_sleep;
         if self.sleep_guard_active != want {
             set_prevent_sleep(want);
             self.sleep_guard_active = want;
@@ -705,6 +712,11 @@ impl App {
         self.last_wall_tick = Some(now);
         if !is_wake_gap(gap) {
             return;
+        }
+        // После выхода из сна перезапрашиваем удержание системы, чтобы
+        // продолжение полной индексации снова не прервалось сном.
+        if self.sleep_guard_active && self.indexing && self.prevent_sleep {
+            set_prevent_sleep(true);
         }
         self.idle_checked = None;
         if self.indexing {
@@ -745,6 +757,7 @@ impl App {
             if self.indexing && !self.pause_requested && !self.forced {
                 self.pause_requested = true;
                 self.pending_roots = Some(storage::load_settings(&storage::index_dir()).roots);
+                self.sync_sleep_guard();
                 self.cancel_index();
                 self.status = "Индексация приостановлена (вы работаете) — продолжится при простое"
                     .to_string();
@@ -1107,6 +1120,7 @@ impl App {
                             self.pending_roots =
                                 Some(storage::load_settings(&storage::index_dir()).roots);
                         }
+                        self.sync_sleep_guard();
                         self.status =
                             "Индексация приостановлена — продолжится при простое".to_string();
                         self.restart_watcher();

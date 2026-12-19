@@ -327,28 +327,76 @@ pub(super) fn apply_acrylic_blur() -> bool {
     unsafe { set_attr(hwnd, &mut data) != 0 }
 }
 
-/// Простой машины: сколько секунд назад был последний ввод пользователя.
+/// Не даёт Windows уйти в автоматический сон, пока идёт полная индексация.
 ///
-/// Windows — `GetLastInputInfo`; на других ОС автообновление по простою не включается.
-/// Запрещает системе уходить в спящий режим, пока идёт индексация.
-/// `ES_SYSTEM_REQUIRED` без `ES_DISPLAY_REQUIRED`: экран может гаснуть.
+/// Помимо классического `SetThreadExecutionState` (S3/рабочий стол), на
+/// Windows 8+ создаётся power request с `PowerRequestSystemRequired` и
+/// `PowerRequestExecutionRequired`: это удерживает систему в рабочем состоянии
+/// и не даёт Modern Standby/диспетчеру процесса приостановить фоновую
+/// индексацию. Ручной сон из меню «Пуск» Windows всё равно разрешён.
 #[cfg(windows)]
-pub(super) fn set_prevent_sleep(enable: bool) {
+pub(super) fn set_prevent_sleep(enable: bool) -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Power::{
-        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, PowerClearRequest, PowerCreateRequest,
+        PowerRequestExecutionRequired, PowerRequestSystemRequired, PowerSetRequest,
+        SetThreadExecutionState,
     };
-    // SAFETY: вызов только меняет флаг питания для текущего потока/процесса.
+    use windows_sys::Win32::System::Threading::{
+        POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+    };
+
+    static REQUEST_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static REASON_WIDE: OnceLock<Vec<u16>> = OnceLock::new();
+
+    // SAFETY: вызовы Win32 с валидными указателями/дескрипторами; причину
+    // запроса держим в статическом буфере на всё время жизни процесса.
     unsafe {
         if enable {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            let thread_ok = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0;
+            let mut request_ok = REQUEST_HANDLE.load(Ordering::Relaxed) != 0;
+            if !request_ok {
+                let reason = REASON_WIDE.get_or_init(|| {
+                    "Поисковик: полная индексация\0"
+                        .encode_utf16()
+                        .collect::<Vec<u16>>()
+                });
+                let context = REASON_CONTEXT {
+                    Version: 0,
+                    Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                    Reason: REASON_CONTEXT_0 {
+                        SimpleReasonString: reason.as_ptr() as *mut u16,
+                    },
+                };
+                let handle = PowerCreateRequest(&context);
+                if !handle.is_null() {
+                    let _ = PowerSetRequest(handle, PowerRequestSystemRequired);
+                    let _ = PowerSetRequest(handle, PowerRequestExecutionRequired);
+                    REQUEST_HANDLE.store(handle as isize, Ordering::Relaxed);
+                    request_ok = true;
+                }
+            }
+            thread_ok && request_ok
         } else {
-            SetThreadExecutionState(ES_CONTINUOUS);
+            let raw = REQUEST_HANDLE.swap(0, Ordering::Relaxed);
+            if raw != 0 {
+                let handle = raw as *mut std::ffi::c_void;
+                let _ = PowerClearRequest(handle, PowerRequestExecutionRequired);
+                let _ = PowerClearRequest(handle, PowerRequestSystemRequired);
+                CloseHandle(handle);
+            }
+            SetThreadExecutionState(ES_CONTINUOUS) != 0
         }
     }
 }
 
 #[cfg(not(windows))]
-pub(super) fn set_prevent_sleep(_enable: bool) {}
+pub(super) fn set_prevent_sleep(_enable: bool) -> bool {
+    true
+}
 
 /// Разрыв между кадрами GUI, считающийся пробуждением после сна.
 pub(super) fn is_wake_gap(gap_secs: u64) -> bool {

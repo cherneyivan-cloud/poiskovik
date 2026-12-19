@@ -408,10 +408,10 @@ impl App {
                     let prevent_sleep = ui
                         .checkbox(
                             &mut self.prevent_sleep,
-                            "Не переходить в спящий режим до окончания индексации",
+                            "Не переходить в спящий режим при полной индексации",
                         )
                         .on_hover_text(
-                            "Система не уйдёт в сон, пока идёт индексация; экран может гаснуть",
+                            "Не даёт Windows уйти в автоматический сон (включая Modern Standby), пока идёт индексация. Ручной сон из меню «Пуск» Windows не блокируется. Сохраняется кнопкой «Сохранить».",
                         );
                     if prevent_sleep.changed() {
                         let mut settings = storage::load_settings(&index_dir);
