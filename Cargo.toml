@@ -1,6 +1,6 @@
 [package]
 name = "poiskovik"
-version = "0.2.50"
+version = "0.2.51"
 edition = "2024"
 description = "Rust-аналог Google Desktop Search: локальный поиск по файлам диска (CLI + трей)"
 license = "MIT"
@@ -47,6 +47,7 @@ tray-icon = { version = "0.26", optional = true }
 # Выбор папок для индексации через нативный диалог.
 rfd = { version = "0.15", optional = true }
 tantivy = { version = "0.22", features = ["zstd-compression"] }
+zstd = "0.13"
 acadrust = "0.6.9"
 
 [dev-dependencies]

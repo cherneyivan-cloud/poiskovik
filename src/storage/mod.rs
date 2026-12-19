@@ -31,6 +31,8 @@ mod meta;
 use meta::DOCS_META_MAGIC;
 pub use meta::*;
 use meta::{DOCS_META_FILE, DOCS_META_OPS};
+mod content;
+pub use content::*;
 
 const INDEX_BIN: &str = "index.bin";
 const INDEX_JSON: &str = "index.json";
@@ -513,6 +515,17 @@ pub fn optimize_cache(dir: &Path, backup_dir: &Path) -> Result<OptimizeReport, S
 
     // 3) Загружаем актуальные метаданные и сохраняем в сжатом GDDMETA2.
     let docs_meta_docs = compact_docs_meta(dir).map_err(|e| format!("docs_meta: {e}"))?;
+    if dir.join(CONTENT_IDX_FILE).exists() {
+        let meta = load_docs_meta(dir);
+        let mut keep: Vec<u64> = meta
+            .values()
+            .filter(|i| i.hash != 0)
+            .map(|i| i.hash)
+            .collect();
+        keep.sort_unstable();
+        keep.dedup();
+        compact_content_store_from_store(dir, &keep).map_err(|e| format!("content store: {e}"))?;
+    }
 
     // 3) Убираем легаси-файлы из активного каталога (копии уже в бэкапе).
     let mut removed_legacy = Vec::new();
@@ -619,6 +632,24 @@ pub fn build_v4_candidate(
     build_candidate_ex(current, next, "v4", true, cfg)
 }
 
+/// Этап V5: кандидат с дедупликацией и внешним content-addressed store
+/// (`docs_content.dat/.idx`, zstd), docstore Tantivy без stored `content`.
+pub fn build_v5_candidate(
+    current: &Path,
+    next: &Path,
+    zstd_level: i32,
+    block_size: usize,
+) -> Result<V2BuildReport, String> {
+    if !(1..=19).contains(&zstd_level) {
+        return Err("zstd level должен быть в диапазоне 1..19".to_string());
+    }
+    if !(4096..=1_048_576).contains(&block_size) {
+        return Err("docstore block_size должен быть в диапазоне 4096..1048576".to_string());
+    }
+    let cfg = crate::search::tantivy_engine::DocstoreConfig::zstd(zstd_level, block_size);
+    build_candidate_ex(current, next, "v5", true, cfg)
+}
+
 fn build_candidate_ex(
     current: &Path,
     next: &Path,
@@ -638,7 +669,9 @@ fn build_candidate_ex(
         .ok_or("каталог кандидата занят другим процессом")?;
     let bytes_before = dir_total_bytes(current);
     let mut meta = load_docs_meta(current);
-    let rebuild = if stage == "v4" {
+    let rebuild = if stage == "v5" {
+        crate::search::tantivy_engine::rebuild_v5_index(current, next, &mut meta, docstore)?
+    } else if stage == "v4" {
         crate::search::tantivy_engine::rebuild_v4_index(current, next, &mut meta, docstore)?
     } else if dedup {
         crate::search::tantivy_engine::rebuild_v3_index(current, next, &mut meta)?
@@ -687,6 +720,9 @@ fn build_candidate_ex(
                 "кандидат {stage}: групп дубликатов {grouped} больше документов {meta_after}"
             ));
         }
+    }
+    if stage == "v5" && !next.join(crate::storage::CONTENT_IDX_FILE).exists() {
+        return Err("кандидат v5: не создан индекс content store".to_string());
     }
     let bytes_after = dir_total_bytes(next);
     Ok(V2BuildReport {

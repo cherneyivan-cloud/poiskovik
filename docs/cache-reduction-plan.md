@@ -321,3 +321,31 @@ p95; размер в целевом диапазоне; откат на `index.b
   и подтверждения латентности/кэша; текущий контракт поиска не менялся.
 - Проверки: `oversized_txt_limit_is_two_gib`, A/B-тест V4; всего 333 теста,
   clippy/fmt чисто.
+
+### Этап 4 (V4 включён) и Этап 5 (V5) — 0.2.51
+
+- **V4 включён по умолчанию**: новые индексы создаются со схемой V5 и
+  docstore `zstd(level=1)` / блок 32 КБ (`DocstoreConfig::v4_default`);
+  `update` при сбросе также использует zstd. Старые индексы сохраняют
+  прежние настройки до `prepare-v4`/`prepare-v5`.
+- **V5 внешний content-addressed store**:
+  - `docs_content.dat` — append-only записи `[magic][hash][raw_len][comp_len][codec]`
+    + zstd-сжатый текст; `docs_content.idx` (`GDCIDX01`) — карта
+    `hash -> offset/len/codec`;
+  - `ContentStore` с LRU-кэшем декодирования (64 МБ / 256 записей),
+    `ContentStoreWriter` с атомарной записью idx;
+  - схема `build_schema_external`: `content` по-прежнему индексируется с
+    позициями (фразы/`AROUND`), но не хранится в docstore Tantivy;
+  - `TantivyEngine::try_search` и `fetch_stored_content` берут content из
+    внешнего стора по hash (совместимо со старыми stored-индексами);
+  - потоковая и инкрементальная индексация пишут канонический content в стор,
+    metadata-only копии остаются без content; при promote канона content
+    читается из стора/индекса без перечитывания файлов;
+  - `rebuild_v5_index`/`build_v5_candidate` + CLI `prepare-v5`, `promote-v5`,
+    `rollback-v5` (чекпоинты с flush idx, merge/GC, сайдкар дублей);
+  - `optimize_cache` пересобирает content store только по живым hash.
+- **Проверки:** `v5_external_content_store_migration_promote_and_rollback`
+  (stored→V5, docstore без content, сжатие стора, parity hit-set/сниппетов,
+  promote/rollback), проверка V5-стора и zstd по умолчанию в
+  `v3_streaming_dedup_stores_content_once_and_promotes_on_delete`; всего 334
+  теста, clippy/fmt чисто.

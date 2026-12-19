@@ -232,6 +232,36 @@ enum Command {
         #[arg(long)]
         failed_dir: String,
     },
+    /// Этап V5: собрать кандидат с внешним content-addressed store (zstd).
+    PrepareV5 {
+        /// Каталог кандидата (отдельный от текущего индекса).
+        #[arg(long)]
+        next_dir: String,
+        /// Уровень zstd для docstore/content store (1..19, по умолчанию 1).
+        #[arg(long, default_value_t = 1)]
+        zstd_level: i32,
+        /// Размер блока docstore (4096..1048576, по умолчанию 32768).
+        #[arg(long, default_value_t = 32768)]
+        block_size: usize,
+    },
+    /// Этап V5: атомарно переключить current -> backup, next -> current.
+    PromoteV5 {
+        /// Каталог собранного кандидата.
+        #[arg(long)]
+        next_dir: String,
+        /// Каталог бэкапа старого индекса.
+        #[arg(long)]
+        backup_dir: String,
+    },
+    /// Этап V5: откат backup -> current (текущий уходит в failed).
+    RollbackV5 {
+        /// Каталог бэкапа старого индекса.
+        #[arg(long)]
+        backup_dir: String,
+        /// Куда перенести откатываемый текущий каталог.
+        #[arg(long)]
+        failed_dir: String,
+    },
     /// Этап V1: бэкап легаси, сжатие служебных метаданных, GC сиротских сегментов.
     Optimize {
         /// Каталог вне индекса для резервных копий удаляемых легаси-файлов.
@@ -774,6 +804,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             backup_dir,
             failed_dir,
         } => run_rollback_v4(&dir, &backup_dir, &failed_dir),
+        Command::PrepareV5 {
+            next_dir,
+            zstd_level,
+            block_size,
+        } => run_prepare_v5(&dir, &next_dir, zstd_level, block_size),
+        Command::PromoteV5 {
+            next_dir,
+            backup_dir,
+        } => run_promote_v5(&dir, &next_dir, &backup_dir),
+        Command::RollbackV5 {
+            backup_dir,
+            failed_dir,
+        } => run_rollback_v5(&dir, &backup_dir, &failed_dir),
         Command::Autostart { action } => run_autostart(&action, &dir),
         Command::Optimize { backup_dir } => run_optimize(&dir, &backup_dir),
         Command::Pst {

@@ -594,6 +594,14 @@ fn v3_streaming_dedup_stores_content_once_and_promotes_on_delete() {
         index.join("docs_dups.bin").exists(),
         "сайдкар дубликатов создан"
     );
+    let fresh_meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(index.join("tantivy").join("meta.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        fresh_meta["index_settings"]["docstore_compression"], "zstd(compression_level=1)",
+        "V4 включён по умолчанию для новых индексов"
+    );
+    assert_eq!(fresh_meta["index_settings"]["docstore_blocksize"], 32768);
     let dups = poiskovik::storage::load_dups(&index);
     assert!(
         dups.values().any(|g| g.len() == 2
@@ -602,7 +610,8 @@ fn v3_streaming_dedup_stores_content_once_and_promotes_on_delete() {
         "группа дубликатов в сайдкаре: {dups:?}"
     );
 
-    // В сыром docstore полный content хранится один раз для пары дубликатов.
+    // В свежем V5-индексе content не хранится в docstore, а лежит во внешнем
+    // content store: два уникальных непустых текста (дубль + уникальный файл).
     {
         use tantivy::schema::Value as _;
         let raw = tantivy::Index::open_in_dir(index.join("tantivy")).unwrap();
@@ -610,7 +619,7 @@ fn v3_streaming_dedup_stores_content_once_and_promotes_on_delete() {
         let searcher = reader.searcher();
         let content_field = raw.schema().get_field("content").unwrap();
         let mut total = 0usize;
-        let mut nonempty = 0usize;
+        let mut stored_nonempty = 0usize;
         for seg in searcher.segment_readers() {
             let store = seg.get_store_reader(2).unwrap();
             for doc in store.iter::<tantivy::TantivyDocument>(seg.alive_bitset()) {
@@ -622,12 +631,20 @@ fn v3_streaming_dedup_stores_content_once_and_promotes_on_delete() {
                     .unwrap_or("")
                     .is_empty()
                 {
-                    nonempty += 1;
+                    stored_nonempty += 1;
                 }
             }
         }
         assert_eq!(total, 3, "все три документа в индексе");
-        assert_eq!(nonempty, 2, "content хранится только у канонов двух групп");
+        assert_eq!(
+            stored_nonempty, 0,
+            "V5: content не должен храниться в docstore Tantivy"
+        );
+        assert_eq!(
+            poiskovik::storage::ContentStore::load(&index).len(),
+            2,
+            "content store хранит текст один раз на уникальный hash"
+        );
     }
 
     let hits = search_json(&index, "v3streamphrasemarker");
@@ -838,5 +855,186 @@ fn v4_zstd_candidate_keeps_contract_and_ab_compresses_docstore() {
         zstd_store <= lz4_store,
         "zstd .store должен быть не больше LZ4: {zstd_store} vs {lz4_store}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v5_external_content_store_migration_promote_and_rollback() {
+    use poiskovik::core::{Category, Document};
+    let base = temp_dir("v5");
+    let source = base.join("stored");
+    let next5 = base.join("next5");
+    let backup = base.join("backup");
+    let failed = base.join("failed");
+    let mk = |path: &str, content: &str, size: u64| Document {
+        id: 0,
+        path: path.to_string(),
+        file_name: path.rsplit('\\').next().unwrap_or(path).to_string(),
+        category: Category::Text,
+        size,
+        mtime_ms: 123,
+        title: None,
+        content: content.to_string(),
+        email: None,
+    };
+    let dup_content = "v5migratemarker общий дублирующийся текст ".repeat(30);
+    let phrase_content = "alphaone betatwo gammauniquephraзе ".repeat(20);
+    let long_content = "проектная документация дороги мост труба насыпь ".repeat(500);
+    let docs = vec![
+        mk("C:\\v5\\dup_a.txt", &dup_content, dup_content.len() as u64),
+        mk("C:\\v5\\dup_b.txt", &dup_content, dup_content.len() as u64),
+        mk(
+            "C:\\v5\\phrase.txt",
+            &phrase_content,
+            phrase_content.len() as u64,
+        ),
+        mk("C:\\v5\\long.txt", &long_content, long_content.len() as u64),
+    ];
+    poiskovik::search::tantivy_engine::update(&source, &docs, true).expect("stored-индекс");
+    // V2-индекс из update хранит content в docstore.
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &source.to_string_lossy(),
+        "prepare-v5",
+        "--next-dir",
+        &next5.to_string_lossy(),
+        "--zstd-level",
+        "1",
+        "--block-size",
+        "32768",
+    ]);
+    assert!(ok, "prepare-v5: {err}\n{out}");
+    assert!(out.contains("Кандидат v5 готов"), "вывод: {out}");
+    assert!(next5.join("docs_content.dat").exists());
+    assert!(next5.join("docs_content.idx").exists());
+    assert!(next5.join("docs_dups.bin").exists());
+    let store = poiskovik::storage::ContentStore::load(&next5);
+    assert_eq!(store.len(), 3, "три уникальных непустых content в стор");
+
+    // Сырой docstore кандидата не содержит content, все 4 документа на месте.
+    {
+        use tantivy::schema::Value as _;
+        let raw = tantivy::Index::open_in_dir(next5.join("tantivy")).unwrap();
+        let reader = raw.reader().unwrap();
+        let searcher = reader.searcher();
+        let content_field = raw.schema().get_field("content").unwrap();
+        let mut total = 0usize;
+        let mut stored_nonempty = 0usize;
+        for seg in searcher.segment_readers() {
+            let store = seg.get_store_reader(2).unwrap();
+            for doc in store.iter::<tantivy::TantivyDocument>(seg.alive_bitset()) {
+                let doc = doc.unwrap();
+                total += 1;
+                if !doc
+                    .get_first(content_field)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    stored_nonempty += 1;
+                }
+            }
+        }
+        assert_eq!(total, 4);
+        assert_eq!(stored_nonempty, 0, "content вынесен из docstore");
+    }
+    // Сжатие content store: заметно меньше исходного объёма уникальных текстов.
+    let raw_unique_bytes = (dup_content.len() + phrase_content.len() + long_content.len()) as u64;
+    let dat_bytes = std::fs::metadata(next5.join("docs_content.dat"))
+        .unwrap()
+        .len();
+    assert!(
+        dat_bytes < raw_unique_bytes,
+        "zstd content store должен сжимать текст: {dat_bytes} vs {raw_unique_bytes}"
+    );
+
+    // Hit-set и сниппеты совпадают со stored-индексом.
+    let search_n = |index: &Path, q: &str| -> Vec<Value> {
+        let idx = index.to_string_lossy().into_owned();
+        let (ok, out, err) = run(&["--index-dir", &idx, "search", q, "-n", "100", "--json"]);
+        assert!(ok, "поиск '{q}' не выполнен: {err}\n{out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    for q in [
+        "v5migratemarker",
+        "\"alphaone betatwo\"",
+        "gammauniquephraзе",
+        "phrase.txt",
+    ] {
+        let view = |hits: &[Value]| {
+            let mut rows: Vec<(String, String, u64)> = hits
+                .iter()
+                .map(|h| {
+                    let mut group = vec![h["path"].as_str().unwrap_or("").to_string()];
+                    if let Some(dups) = h["duplicate_paths"].as_array() {
+                        for p in dups {
+                            if let Some(s) = p.as_str() {
+                                group.push(s.to_string());
+                            }
+                        }
+                    }
+                    group.sort();
+                    (
+                        group.join("|"),
+                        h["snippet"].as_str().unwrap_or("").to_string(),
+                        h["copies"].as_u64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            view(&search_n(&source, q)),
+            view(&search_n(&next5, q)),
+            "parity V5 для '{q}'"
+        );
+    }
+    let hits = search_n(&next5, "v5migratemarker");
+    let group = hits
+        .iter()
+        .find(|h| h["copies"].as_u64().unwrap_or(0) >= 2)
+        .expect("группа дубликатов V5");
+    assert!(
+        hit_paths(std::slice::from_ref(group))
+            .iter()
+            .any(|p| p.ends_with("dup_b.txt"))
+    );
+
+    let source_s = source.to_string_lossy().into_owned();
+    let next5_s = next5.to_string_lossy().into_owned();
+    let backup_s = backup.to_string_lossy().into_owned();
+    let failed_s = failed.to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &source_s,
+        "promote-v5",
+        "--next-dir",
+        &next5_s,
+        "--backup-dir",
+        &backup_s,
+    ]);
+    assert!(ok, "promote-v5: {err}\n{out}");
+    assert!(source.join("docs_content.idx").exists());
+    assert!(has_path_suffix(
+        &search_json(&source, "v5migratemarker"),
+        "dup_a.txt"
+    ));
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &source_s,
+        "rollback-v5",
+        "--backup-dir",
+        &backup_s,
+        "--failed-dir",
+        &failed_s,
+    ]);
+    assert!(ok, "rollback-v5: {err}\n{out}");
+    assert!(failed.exists());
+    assert!(!backup.exists());
+    assert!(has_path_suffix(
+        &search_json(&source, "v5migratemarker"),
+        "dup_a.txt"
+    ));
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -34,7 +34,7 @@ const TOKENIZER: &str = "poiskovik";
 /// Имя токенизатора в индексах, созданных версиями 0.2.18–0.2.19.
 /// Регистрируем его как алиас, чтобы существующий индекс открывался для записи.
 const LEGACY_TOKENIZER: &str = "gdesktop";
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const V2_CHECKPOINT_FILE: &str = "poiskovik-v2.checkpoint";
 
 /// Настройки docstore для кандидатов V4 (A/B LZ4 vs zstd).
@@ -70,6 +70,11 @@ impl DocstoreConfig {
         }
     }
 
+    /// Включённый V4 по умолчанию: zstd level 1, блок 32 КБ.
+    pub fn v4_default() -> Self {
+        Self::zstd(1, 32_768)
+    }
+
     pub fn label(&self) -> String {
         match self.compression {
             DocstoreCompression::Lz4 => "lz4".to_string(),
@@ -77,7 +82,7 @@ impl DocstoreConfig {
         }
     }
 
-    fn to_settings(self) -> tantivy::IndexSettings {
+    pub fn to_settings(self) -> tantivy::IndexSettings {
         let compression = match self.compression {
             DocstoreCompression::Lz4 => tantivy::store::Compressor::Lz4,
             DocstoreCompression::Zstd { level } => {
@@ -181,6 +186,7 @@ struct Fields {
     name: Field,
     title: Field,
     content: Field,
+    content_stored: bool,
     ext: Field,
     category: Field,
     hash: Option<Field>,
@@ -193,6 +199,16 @@ fn build_schema() -> (Schema, Fields) {
 }
 
 fn build_schema_with_tokenizer(tokenizer: &str) -> (Schema, Fields) {
+    build_schema_variant(tokenizer, true)
+}
+
+/// Схема V5: `content` индексируется (позиции для фраз/AROUND), но не
+/// хранится в docstore — тексты лежат во внешнем content store по hash.
+fn build_schema_external(tokenizer: &str) -> (Schema, Fields) {
+    build_schema_variant(tokenizer, false)
+}
+
+fn build_schema_variant(tokenizer: &str, store_content: bool) -> (Schema, Fields) {
     // Схема v2 (V2): позиции нужны только content (фразы/AROUND). Для
     // path/name/title оставляем частоты, но без позиций и fieldnorms —
     // меньше .pos/.fieldnorm и термо-словарей. Ключ не храним в docstore,
@@ -205,13 +221,21 @@ fn build_schema_with_tokenizer(tokenizer: &str) -> (Schema, Fields) {
                 .set_fieldnorms(false),
         )
         .set_stored();
-    let content_opts = TextOptions::default()
-        .set_indexing_options(
+    let content_opts = if store_content {
+        TextOptions::default()
+            .set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(tokenizer)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            )
+            .set_stored()
+    } else {
+        TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
                 .set_tokenizer(tokenizer)
                 .set_index_option(IndexRecordOption::WithFreqsAndPositions),
         )
-        .set_stored();
+    };
     let raw_nostore = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_tokenizer("raw")
@@ -248,6 +272,7 @@ fn build_schema_with_tokenizer(tokenizer: &str) -> (Schema, Fields) {
             name,
             title,
             content,
+            content_stored: store_content,
             ext,
             category,
             hash: Some(hash),
@@ -386,12 +411,20 @@ pub fn fetch_stored_content(dir: &Path, path: &str) -> Option<String> {
     let top = searcher.search(&query, &TopDocs::with_limit(1)).ok()?;
     let (_, addr) = top.first()?;
     let doc: TantivyDocument = searcher.doc(*addr).ok()?;
-    Some(
-        doc.get_first(fields.content)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-    )
+    if fields.content_stored {
+        return Some(
+            doc.get_first(fields.content)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        );
+    }
+    let hash = fields
+        .hash
+        .and_then(|f| doc.get_first(f))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    crate::storage::ContentStore::read_hash(dir, hash)
 }
 
 fn fetch_stored_content_from_searcher(
@@ -529,13 +562,19 @@ impl Fields {
     /// Достаёт поля из схемы открытого индекса (а не из «свежей» схемы).
     fn from_schema(schema: &Schema) -> Option<Self> {
         let f = |name: &str| schema.get_field(name).ok();
+        let content = f("content")?;
+        let content_stored = matches!(
+            schema.get_field_entry(content).field_type(),
+            tantivy::schema::FieldType::Str(opts) if opts.is_stored()
+        );
         Some(Self {
             key: f("key")?,
             path: f("path")?,
             path_lc: f("path_lc")?,
             name: f("name")?,
             title: f("title")?,
-            content: f("content")?,
+            content,
+            content_stored,
             ext: f("ext")?,
             category: f("category")?,
             hash: schema.get_field("hash").ok(),
@@ -660,7 +699,8 @@ pub struct TantivyEngine {
     reader: IndexReader,
     fields: Fields,
     dir: PathBuf,
-    dups: std::sync::OnceLock<crate::storage::DupsMap>,
+    dups: std::sync::OnceLock<Box<crate::storage::DupsMap>>,
+    content_store: std::sync::OnceLock<Box<crate::storage::ContentStore>>,
 }
 
 impl TantivyEngine {
@@ -701,13 +741,20 @@ impl TantivyEngine {
             fields,
             dir: dir.to_path_buf(),
             dups: std::sync::OnceLock::new(),
+            content_store: std::sync::OnceLock::new(),
         })
     }
 
     /// Сайдкар групп дубликатов V3 (лениво, один раз на открытый индекс).
     fn dups(&self) -> &crate::storage::DupsMap {
         self.dups
-            .get_or_init(|| crate::storage::load_dups(&self.dir))
+            .get_or_init(|| Box::new(crate::storage::load_dups(&self.dir)))
+    }
+
+    /// Внешний content store V5 (лениво, только для индексов без stored content).
+    fn content_store(&self) -> &crate::storage::ContentStore {
+        self.content_store
+            .get_or_init(|| Box::new(crate::storage::ContentStore::load(&self.dir)))
     }
 
     pub fn len(&self) -> usize {
@@ -781,6 +828,7 @@ impl TantivyEngine {
         // сохранённого содержимого — самая дорогая часть выдачи на больших текстах.
         let fields = self.fields;
         let dups = self.dups();
+        let content_store = (!fields.content_stored).then(|| self.content_store());
         let raw: Vec<(SearchHit, u64)> = top
             .into_par_iter()
             .map(|(score, addr)| -> Result<(SearchHit, u64), TantivyError> {
@@ -801,9 +849,10 @@ impl TantivyEngine {
                     .and_then(|f| doc.get_first(f))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                // Metadata-only копия V3: content лежит в каноническом документе
-                // группы; достаём его для корректного сниппета.
-                if content.is_empty()
+                // V5: content не stored в Tantivy — берём из внешнего стора по hash.
+                if let Some(store) = content_store {
+                    content = store.get(hash).unwrap_or_default();
+                } else if content.is_empty()
                     && hash != 0
                     && let Some(group) = dups.get(&hash)
                     && group.len() >= 2
@@ -811,6 +860,8 @@ impl TantivyEngine {
                     && let Some(canon_content) =
                         fetch_stored_content_from_searcher(&searcher, &fields, canonical)
                 {
+                    // Metadata-only копия V3 в stored-индексе: content лежит
+                    // в каноническом документе группы.
                     content = canon_content;
                 }
                 let size = doc
@@ -1376,7 +1427,11 @@ pub fn update(dir: &Path, docs: &[Document], reset: bool) -> Result<(), String> 
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let index = if reset {
         let (schema, _) = build_schema();
-        Index::create_in_dir(&path, schema).map_err(|e| e.to_string())?
+        Index::builder()
+            .schema(schema)
+            .settings(DocstoreConfig::v4_default().to_settings())
+            .create_in_dir(&path)
+            .map_err(|e| e.to_string())?
     } else {
         existing.ok_or("индекс не открылся")?
     };
@@ -1479,6 +1534,7 @@ pub struct StreamWriter {
     writer: tantivy::IndexWriter,
     fields: Fields,
     dir: PathBuf,
+    content_writer: Option<crate::storage::ContentStoreWriter>,
 }
 
 impl StreamWriter {
@@ -1491,8 +1547,13 @@ impl StreamWriter {
             _ => {
                 let _ = std::fs::remove_dir_all(&path);
                 std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-                let (schema, _) = build_schema();
-                Index::create_in_dir(&path, schema).map_err(|e| e.to_string())?
+                crate::storage::remove_content_store(dir);
+                let (schema, _) = build_schema_external(TOKENIZER);
+                Index::builder()
+                    .schema(schema)
+                    .settings(DocstoreConfig::v4_default().to_settings())
+                    .create_in_dir(&path)
+                    .map_err(|e| e.to_string())?
             }
         };
         let fields = Fields::from_schema(&index.schema()).ok_or("несовместимая схема индекса")?;
@@ -1503,10 +1564,19 @@ impl StreamWriter {
         let writer = index
             .writer_with_num_threads(threads, 256 * 1024 * 1024)
             .map_err(|e| e.to_string())?;
+        let content_writer = if fields.content_stored {
+            None
+        } else {
+            Some(
+                crate::storage::ContentStoreWriter::open_default(dir)
+                    .map_err(|e| format!("content store: {e}"))?,
+            )
+        };
         Ok(Self {
             writer,
             fields,
             dir: dir.to_path_buf(),
+            content_writer,
         })
     }
 
@@ -1533,6 +1603,13 @@ impl StreamWriter {
     }
 
     fn push_document(&mut self, doc: &Document, hash: u64, content: String) -> Result<(), String> {
+        if let Some(cw) = self.content_writer.as_mut()
+            && hash != 0
+            && !content.is_empty()
+        {
+            cw.put(hash, &content)
+                .map_err(|e| format!("content store: {e}"))?;
+        }
         let key = doc_key(&doc.path);
         self.writer
             .delete_term(Term::from_field_text(self.fields.key, &key));
@@ -1566,6 +1643,10 @@ impl StreamWriter {
     /// Фиксирует порцию на диске — изменения сразу видны поиску.
     pub fn commit(&mut self) -> Result<(), String> {
         self.writer.commit().map_err(|e| e.to_string())?;
+        if let Some(cw) = self.content_writer.as_mut() {
+            cw.flush_index()
+                .map_err(|e| format!("content store index: {e}"))?;
+        }
         Ok(())
     }
 
@@ -1694,7 +1775,7 @@ pub fn rebuild_v2_index(
     next: &Path,
     meta: &mut crate::storage::DocInfoMap,
 ) -> Result<V2RebuildReport, String> {
-    rebuild_index(current, next, meta, false, DocstoreConfig::default())
+    rebuild_index(current, next, meta, false, DocstoreConfig::default(), false)
 }
 
 /// Этап V3: кандидат с дедупликацией контента — полный `content` хранится
@@ -1705,7 +1786,7 @@ pub fn rebuild_v3_index(
     next: &Path,
     meta: &mut crate::storage::DocInfoMap,
 ) -> Result<V2RebuildReport, String> {
-    rebuild_index(current, next, meta, true, DocstoreConfig::default())
+    rebuild_index(current, next, meta, true, DocstoreConfig::default(), false)
 }
 
 /// Этап V4: кандидат V3 (дедуп) с настраиваемым сжатием docstore (zstd/LZ4).
@@ -1715,7 +1796,19 @@ pub fn rebuild_v4_index(
     meta: &mut crate::storage::DocInfoMap,
     docstore: DocstoreConfig,
 ) -> Result<V2RebuildReport, String> {
-    rebuild_index(current, next, meta, true, docstore)
+    rebuild_index(current, next, meta, true, docstore, false)
+}
+
+/// Этап V5: кандидат с дедупликацией и внешним content-addressed store:
+/// `content` индексируется, но не хранится в docstore Tantivy; тексты лежат в
+/// `docs_content.dat/.idx` (zstd, один раз на hash).
+pub fn rebuild_v5_index(
+    current: &Path,
+    next: &Path,
+    meta: &mut crate::storage::DocInfoMap,
+    docstore: DocstoreConfig,
+) -> Result<V2RebuildReport, String> {
+    rebuild_index(current, next, meta, true, docstore, true)
 }
 
 fn rebuild_index(
@@ -1724,6 +1817,7 @@ fn rebuild_index(
     meta: &mut crate::storage::DocInfoMap,
     dedup: bool,
     docstore: DocstoreConfig,
+    external_content: bool,
 ) -> Result<V2RebuildReport, String> {
     use std::time::{Duration, Instant};
     const COMMIT_DOCS: usize = 20_000;
@@ -1749,7 +1843,9 @@ fn rebuild_index(
     let dst_path = index_path(next);
     let expected_settings = docstore.to_settings();
     let custom_compression = docstore.compression != DocstoreCompression::Lz4;
-    let cp_version = if custom_compression {
+    let cp_version = if external_content {
+        5u32
+    } else if custom_compression {
         4u32
     } else if dedup {
         2u32
@@ -1777,10 +1873,15 @@ fn rebuild_index(
     } else {
         let _ = std::fs::remove_dir_all(&dst_path);
         let _ = std::fs::remove_file(v2_checkpoint_path(next));
+        crate::storage::remove_content_store(next);
         if let Err(e) = std::fs::create_dir_all(&dst_path) {
             return Err(format!("создание каталога кандидата: {e}"));
         }
-        let (schema, _) = build_schema();
+        let (schema, _) = if external_content {
+            build_schema_external(TOKENIZER)
+        } else {
+            build_schema()
+        };
         Index::builder()
             .schema(schema)
             .settings(expected_settings)
@@ -1788,10 +1889,24 @@ fn rebuild_index(
             .map_err(|e| format!("создание Tantivy-кандидата: {e}"))?
     };
     register_tokenizer(&index);
-    let (new_schema, new_fields) = build_schema();
+    let (new_schema, new_fields) = if external_content {
+        build_schema_external(TOKENIZER)
+    } else {
+        build_schema()
+    };
     if index.schema() != new_schema {
         return Err("кандидат создан со старой схемой; пересборка отменена".to_string());
     }
+    let mut content_writer = if external_content {
+        Some(
+            crate::storage::ContentStoreWriter::open_default(next)
+                .map_err(|e| format!("content store кандидата: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let src_content_store =
+        (!src_fields.content_stored).then(|| crate::storage::ContentStore::load(current));
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(4))
         .unwrap_or(2);
@@ -1850,11 +1965,15 @@ fn rebuild_index(
             let path = get_str(&doc, src_fields.path);
             let file_name = get_str(&doc, src_fields.name);
             let mut title = get_str(&doc, src_fields.title);
-            let content = get_str(&doc, src_fields.content);
             let hash = doc
                 .get_first(src_fields.hash.unwrap_or(src_fields.size))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            let source_is_copy = dedup
+                && hash != 0
+                && dedup_state
+                    .canonical(hash)
+                    .is_some_and(|canon| canon != path.as_str());
             let size = doc
                 .get_first(src_fields.size)
                 .and_then(|v| v.as_u64())
@@ -1889,6 +2008,16 @@ fn rebuild_index(
             if processed <= resumed_from {
                 continue;
             }
+            let content = if src_fields.content_stored {
+                get_str(&doc, src_fields.content)
+            } else if source_is_copy {
+                String::new()
+            } else {
+                src_content_store
+                    .as_ref()
+                    .and_then(|s| s.get(hash))
+                    .unwrap_or_default()
+            };
             writer.delete_term(Term::from_field_text(new_fields.key, &doc_key(&path)));
             let content = if dedup && hash != 0 {
                 match dedup_state.canonical(hash).map(str::to_owned) {
@@ -1902,6 +2031,14 @@ fn rebuild_index(
             } else {
                 content
             };
+            if external_content
+                && hash != 0
+                && !content.is_empty()
+                && let Some(cw) = content_writer.as_mut()
+            {
+                cw.put(hash, &content)
+                    .map_err(|e| format!("content store кандидата: {e}"))?;
+            }
             let td = build_tantivy_document(
                 &new_fields,
                 &path,
@@ -1923,6 +2060,10 @@ fn rebuild_index(
                 writer
                     .commit()
                     .map_err(|e| format!("commit кандидата: {e}"))?;
+                if let Some(cw) = content_writer.as_mut() {
+                    cw.flush_index()
+                        .map_err(|e| format!("content store кандидата: {e}"))?;
+                }
                 batches += 1;
                 since_commit = 0;
                 last_commit = Instant::now();
@@ -1933,7 +2074,9 @@ fn rebuild_index(
                     processed,
                 };
                 write_v2_checkpoint(next, &cp)?;
-                if dedup {
+                if external_content {
+                    eprintln!("v5: пересборка {processed}/{source_docs} документов");
+                } else if dedup {
                     eprintln!(
                         "v3/v4 ({}): пересборка {processed}/{source_docs} документов",
                         docstore.label()
@@ -1950,6 +2093,10 @@ fn rebuild_index(
             .commit()
             .map_err(|e| format!("финальный commit кандидата: {e}"))?;
         batches += 1;
+    }
+    if let Some(cw) = content_writer.take() {
+        cw.finish()
+            .map_err(|e| format!("content store кандидата: {e}"))?;
     }
     let cp_end = V2Checkpoint {
         version: cp_version,
