@@ -34,7 +34,8 @@ const TOKENIZER: &str = "poiskovik";
 /// Имя токенизатора в индексах, созданных версиями 0.2.18–0.2.19.
 /// Регистрируем его как алиас, чтобы существующий индекс открывался для записи.
 const LEGACY_TOKENIZER: &str = "gdesktop";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
+const V2_CHECKPOINT_FILE: &str = "poiskovik-v2.checkpoint";
 const MANIFEST_FILE: &str = "tantivy_manifest.bin";
 const MANIFEST_JSON: &str = "tantivy_manifest.json";
 const HASHES_FILE: &str = "tantivy_hashes.bin";
@@ -134,22 +135,48 @@ fn build_schema() -> (Schema, Fields) {
 }
 
 fn build_schema_with_tokenizer(tokenizer: &str) -> (Schema, Fields) {
-    let text = TextOptions::default()
+    // Схема v2 (V2): позиции нужны только content (фразы/AROUND). Для
+    // path/name/title оставляем частоты, но без позиций и fieldnorms —
+    // меньше .pos/.fieldnorm и термо-словарей. Ключ не храним в docstore,
+    // category храним компактной строкой (нужна SearchHit.category).
+    let short = TextOptions::default()
+        .set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(tokenizer)
+                .set_index_option(IndexRecordOption::WithFreqs)
+                .set_fieldnorms(false),
+        )
+        .set_stored();
+    let content_opts = TextOptions::default()
         .set_indexing_options(
             TextFieldIndexing::default()
                 .set_tokenizer(tokenizer)
                 .set_index_option(IndexRecordOption::WithFreqsAndPositions),
         )
         .set_stored();
+    let raw_nostore = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("raw")
+            .set_index_option(IndexRecordOption::Basic)
+            .set_fieldnorms(false),
+    );
+    let raw_store = TextOptions::default()
+        .set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("raw")
+                .set_index_option(IndexRecordOption::Basic)
+                .set_fieldnorms(false),
+        )
+        .set_stored();
     let mut b = Schema::builder();
-    let key = b.add_text_field("key", tantivy::schema::STRING | tantivy::schema::STORED);
-    let path = b.add_text_field("path", text.clone());
-    let path_lc = b.add_text_field("path_lc", tantivy::schema::STRING);
-    let name = b.add_text_field("name", text.clone());
-    let title = b.add_text_field("title", text.clone());
-    let content = b.add_text_field("content", text);
-    let ext = b.add_text_field("ext", tantivy::schema::STRING);
-    let category = b.add_text_field("category", tantivy::schema::STRING);
+    let key = b.add_text_field("key", raw_nostore.clone());
+    let path = b.add_text_field("path", short.clone());
+    let path_lc = b.add_text_field("path_lc", raw_nostore.clone());
+    let name = b.add_text_field("name", short.clone());
+    let title = b.add_text_field("title", short);
+    let content = b.add_text_field("content", content_opts);
+    let ext = b.add_text_field("ext", raw_nostore);
+    let category = b.add_text_field("category", raw_store);
     let hash = b.add_u64_field("hash", tantivy::schema::FAST | tantivy::schema::STORED);
     let size = b.add_u64_field("size", tantivy::schema::FAST | tantivy::schema::STORED);
     let mtime = b.add_i64_field("mtime", tantivy::schema::FAST | tantivy::schema::STORED);
@@ -170,6 +197,42 @@ fn build_schema_with_tokenizer(tokenizer: &str) -> (Schema, Fields) {
             mtime,
         },
     )
+}
+
+/// Собирает Tantivy-документ по полям конкретной схемы (v1/v2). Общий путь для
+/// update/streaming/v2-миграции; `key`/`path_lc`/`ext` вычисляются здесь.
+#[allow(clippy::too_many_arguments)]
+fn build_tantivy_document(
+    fields: &Fields,
+    path: &str,
+    file_name: &str,
+    title: &str,
+    content: String,
+    category: &str,
+    hash: u64,
+    size: u64,
+    mtime: i64,
+) -> TantivyDocument {
+    let key = doc_key(path);
+    let mut td = TantivyDocument::default();
+    td.add_text(fields.key, &key);
+    td.add_text(fields.path, path);
+    td.add_text(fields.path_lc, path.to_lowercase());
+    td.add_text(fields.name, file_name);
+    // Не дублируем title, совпадающий с именем файла: при выдаче пустой title
+    // заменяется на name, поиск по этим словам уже идёт через поле name.
+    if !title.is_empty() && title != file_name {
+        td.add_text(fields.title, title);
+    }
+    td.add_field_value(fields.content, tantivy::schema::OwnedValue::Str(content));
+    td.add_text(fields.ext, ext_of(file_name));
+    td.add_text(fields.category, category);
+    if let Some(hash_field) = fields.hash {
+        td.add_u64(hash_field, hash);
+    }
+    td.add_u64(fields.size, size);
+    td.add_i64(fields.mtime, mtime);
+    td
 }
 
 impl Fields {
@@ -1046,20 +1109,17 @@ pub fn update(dir: &Path, docs: &[Document], reset: bool) -> Result<(), String> 
         if !reset {
             writer.delete_term(Term::from_field_text(fields.key, &key));
         }
-        let mut td = TantivyDocument::default();
-        td.add_text(fields.key, &key);
-        td.add_text(fields.path, &doc.path);
-        td.add_text(fields.path_lc, doc.path.to_lowercase());
-        td.add_text(fields.name, &doc.file_name);
-        td.add_text(fields.title, doc.title.as_deref().unwrap_or(""));
-        td.add_text(fields.content, &doc.content);
-        td.add_text(fields.ext, ext_of(&doc.file_name));
-        td.add_text(fields.category, doc.category.as_xml_str());
-        if let Some(hash_field) = fields.hash {
-            td.add_u64(hash_field, hash);
-        }
-        td.add_u64(fields.size, doc.size);
-        td.add_i64(fields.mtime, doc.mtime_ms);
+        let td = build_tantivy_document(
+            &fields,
+            &doc.path,
+            &doc.file_name,
+            doc.title.as_deref().unwrap_or(""),
+            doc.content.clone(),
+            doc.category.as_xml_str(),
+            hash,
+            doc.size,
+            doc.mtime_ms,
+        );
         writer.add_document(td).map_err(|e| e.to_string())?;
     }
     writer.commit().map_err(|e| e.to_string())?;
@@ -1141,23 +1201,17 @@ impl StreamWriter {
         let key = doc_key(&doc.path);
         self.writer
             .delete_term(Term::from_field_text(self.fields.key, &key));
-        let mut td = TantivyDocument::default();
-        td.add_text(self.fields.key, &key);
-        td.add_text(self.fields.path, &doc.path);
-        td.add_text(self.fields.path_lc, doc.path.to_lowercase());
-        td.add_text(self.fields.name, &doc.file_name);
-        td.add_text(self.fields.title, doc.title.as_deref().unwrap_or(""));
-        td.add_field_value(
-            self.fields.content,
-            tantivy::schema::OwnedValue::Str(content),
+        let td = build_tantivy_document(
+            &self.fields,
+            &doc.path,
+            &doc.file_name,
+            doc.title.as_deref().unwrap_or(""),
+            content,
+            doc.category.as_xml_str(),
+            hash,
+            doc.size,
+            doc.mtime_ms,
         );
-        td.add_text(self.fields.ext, ext_of(&doc.file_name));
-        td.add_text(self.fields.category, doc.category.as_xml_str());
-        if let Some(hash_field) = self.fields.hash {
-            td.add_u64(hash_field, hash);
-        }
-        td.add_u64(self.fields.size, doc.size);
-        td.add_i64(self.fields.mtime, doc.mtime_ms);
         self.writer.add_document(td).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1257,6 +1311,274 @@ pub fn write_meta_files(dir: &Path, meta: &crate::storage::DocInfoMap) -> Result
 }
 
 /// Сниппет вокруг первого вхождения термина запроса (surface-форма).
+/// Параметры/результат пересборки Tantivy-индекса в схему v2 (V2).
+#[derive(Debug, Clone)]
+pub struct V2RebuildReport {
+    pub documents: usize,
+    pub source_documents: u64,
+    pub resumed_from: u64,
+    pub segments_before: usize,
+    pub segments_after: usize,
+    pub batches: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct V2Checkpoint {
+    version: u32,
+    source_generation: i64,
+    source_docs: u64,
+    processed: u64,
+}
+
+fn v2_checkpoint_path(next: &Path) -> PathBuf {
+    next.join(V2_CHECKPOINT_FILE)
+}
+
+fn read_v2_checkpoint(next: &Path) -> Option<V2Checkpoint> {
+    let bytes = std::fs::read(v2_checkpoint_path(next)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_v2_checkpoint(next: &Path, cp: &V2Checkpoint) -> Result<(), String> {
+    std::fs::create_dir_all(next).map_err(|e| e.to_string())?;
+    let target = v2_checkpoint_path(next);
+    let tmp = target.with_extension("checkpoint.tmp");
+    let payload = serde_json::to_vec(cp).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, payload).map_err(|e| e.to_string())?;
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| e.to_string())
+}
+
+/// Пересобирает Tantivy-индекс в схему v2 из старого docstore + `docs_meta`
+/// (без чтения исходных файлов): новые опции полей, merge сегментов, GC,
+/// чекпоинты по батчам для возобновления. Старый каталог только читается.
+pub fn rebuild_v2_index(
+    current: &Path,
+    next: &Path,
+    meta: &mut crate::storage::DocInfoMap,
+) -> Result<V2RebuildReport, String> {
+    use std::time::{Duration, Instant};
+    const COMMIT_DOCS: usize = 20_000;
+    const COMMIT_SECS: u64 = 15;
+
+    let src_path = current.join(DIR_NAME);
+    if !src_path.join("meta.json").exists() {
+        return Err("исходный Tantivy-индекс не найден".to_string());
+    }
+    let src_index =
+        Index::open_in_dir(&src_path).map_err(|e| format!("открытие старого индекса: {e}"))?;
+    register_tokenizer(&src_index);
+    let src_fields = Fields::from_schema(&src_index.schema())
+        .ok_or_else(|| "несовместимая схема старого индекса".to_string())?;
+    let src_reader = src_index
+        .reader()
+        .map_err(|e| format!("reader старого индекса: {e}"))?;
+    let src_searcher = src_reader.searcher();
+    let source_docs = src_searcher.num_docs();
+    let segments_before = src_searcher.segment_readers().len();
+    let source_generation = crate::storage::generation(current).unwrap_or(0);
+
+    let dst_path = index_path(next);
+    let mut resumed_from = 0u64;
+    let mut resume_ok = false;
+    if let Some(cp) = read_v2_checkpoint(next)
+        && cp.version == 1
+        && cp.source_generation == source_generation
+        && cp.source_docs == source_docs
+        && cp.processed <= source_docs
+        && dst_path.join("meta.json").exists()
+    {
+        resumed_from = cp.processed;
+        resume_ok = true;
+    }
+
+    let index = if resume_ok && let Ok(index) = Index::open_in_dir(&dst_path) {
+        index
+    } else {
+        let _ = std::fs::remove_dir_all(&dst_path);
+        let _ = std::fs::remove_file(v2_checkpoint_path(next));
+        if let Err(e) = std::fs::create_dir_all(&dst_path) {
+            return Err(format!("создание каталога кандидата: {e}"));
+        }
+        let (schema, _) = build_schema();
+        Index::create_in_dir(&dst_path, schema)
+            .map_err(|e| format!("создание Tantivy-кандидата: {e}"))?
+    };
+    register_tokenizer(&index);
+    let (new_schema, new_fields) = build_schema();
+    if index.schema() != new_schema {
+        return Err("кандидат создан со старой схемой; пересборка отменена".to_string());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    let mut writer: tantivy::IndexWriter = index
+        .writer_with_num_threads(threads, 256 * 1024 * 1024)
+        .map_err(|e| format!("writer кандидата: {e}"))?;
+    let cp0 = V2Checkpoint {
+        version: 1,
+        source_generation,
+        source_docs,
+        processed: resumed_from,
+    };
+    write_v2_checkpoint(next, &cp0)?;
+
+    let mut processed = 0u64;
+    let mut since_commit = 0usize;
+    let mut batches = 0u64;
+    let mut last_commit = Instant::now();
+    let mut seen: HashSet<String> = HashSet::with_capacity(source_docs.min(2_000_000) as usize);
+
+    let get_str = |doc: &TantivyDocument, field: Field| -> String {
+        doc.get_first(field)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    for (seg_idx, seg) in src_searcher.segment_readers().iter().enumerate() {
+        let store = seg
+            .get_store_reader(4)
+            .map_err(|e| format!("docstore сегмента {seg_idx}: {e}"))?;
+        for doc_res in store.iter::<TantivyDocument>(seg.alive_bitset()) {
+            let doc = doc_res.map_err(|e| format!("чтение документа старого docstore: {e}"))?;
+            let path = get_str(&doc, src_fields.path);
+            let file_name = get_str(&doc, src_fields.name);
+            let mut title = get_str(&doc, src_fields.title);
+            let content = get_str(&doc, src_fields.content);
+            let hash = doc
+                .get_first(src_fields.hash.unwrap_or(src_fields.size))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let size = doc
+                .get_first(src_fields.size)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mtime = doc
+                .get_first(src_fields.mtime)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let info = meta.get(&path);
+            let category = info
+                .map(|i| i.category.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "file".to_string());
+            if title.is_empty()
+                && let Some(i) = info
+            {
+                title = i.title.clone();
+            }
+            seen.insert(path.clone());
+            meta.insert(
+                path.clone(),
+                crate::storage::DocInfo {
+                    file_name: file_name.clone(),
+                    title: title.clone(),
+                    category: category.clone(),
+                    size,
+                    mtime_ms: mtime,
+                    hash,
+                },
+            );
+            processed += 1;
+            if processed <= resumed_from {
+                continue;
+            }
+            writer.delete_term(Term::from_field_text(new_fields.key, &doc_key(&path)));
+            let td = build_tantivy_document(
+                &new_fields,
+                &path,
+                &file_name,
+                &title,
+                content,
+                &category,
+                hash,
+                size,
+                mtime,
+            );
+            writer
+                .add_document(td)
+                .map_err(|e| format!("добавление документа {path}: {e}"))?;
+            since_commit += 1;
+            if since_commit >= COMMIT_DOCS
+                || (since_commit > 0 && last_commit.elapsed() >= Duration::from_secs(COMMIT_SECS))
+            {
+                writer
+                    .commit()
+                    .map_err(|e| format!("commit кандидата: {e}"))?;
+                batches += 1;
+                since_commit = 0;
+                last_commit = Instant::now();
+                let cp = V2Checkpoint {
+                    version: 1,
+                    source_generation,
+                    source_docs,
+                    processed,
+                };
+                write_v2_checkpoint(next, &cp)?;
+                eprintln!("v2: пересобрано {processed}/{source_docs} документов");
+            }
+        }
+    }
+
+    if since_commit > 0 {
+        writer
+            .commit()
+            .map_err(|e| format!("финальный commit кандидата: {e}"))?;
+        batches += 1;
+    }
+    let cp_end = V2Checkpoint {
+        version: 1,
+        source_generation,
+        source_docs,
+        processed: source_docs.max(processed),
+    };
+    write_v2_checkpoint(next, &cp_end)?;
+
+    meta.retain(|path, _| seen.contains(path));
+
+    let mut ids = index
+        .searchable_segment_ids()
+        .map_err(|e| format!("список сегментов кандидата: {e}"))?;
+    if ids.len() > 1 {
+        ids.sort();
+        writer
+            .merge(&ids)
+            .wait()
+            .map_err(|e| format!("merge сегментов кандидата: {e}"))?;
+    }
+    writer
+        .garbage_collect_files()
+        .wait()
+        .map_err(|e| format!("GC кандидата: {e}"))?;
+    writer
+        .wait_merging_threads()
+        .map_err(|e| format!("завершение merge кандидата: {e}"))?;
+
+    let check_index =
+        Index::open_in_dir(&dst_path).map_err(|e| format!("проверка кандидата: {e}"))?;
+    let check_reader = check_index
+        .reader()
+        .map_err(|e| format!("reader кандидата: {e}"))?;
+    let check_searcher = check_reader.searcher();
+    let documents = check_searcher.num_docs() as usize;
+    let segments_after = check_searcher.segment_readers().len();
+    if documents as u64 != source_docs {
+        return Err(format!(
+            "проверка кандидата: документов {documents}, ожидалось {source_docs}"
+        ));
+    }
+    Ok(V2RebuildReport {
+        documents,
+        source_documents: source_docs,
+        resumed_from,
+        segments_before,
+        segments_after,
+        batches,
+    })
+}
+
 fn make_snippet(
     content: &str,
     pq: &crate::search::query::ParsedQuery,
@@ -1764,5 +2086,184 @@ mod tests {
             "AROUND(N)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v2_hygiene_options_keep_content_positions() {
+        use tantivy::schema::FieldType;
+        let (schema, fields) = build_schema();
+        let text_opts = |field: Field| -> &TextOptions {
+            match schema.get_field_entry(field).field_type() {
+                FieldType::Str(opts) => opts,
+                _ => panic!("ожидалось текстовое поле"),
+            }
+        };
+        for field in [fields.path, fields.name, fields.title] {
+            let opts = text_opts(field);
+            let idx = opts.get_indexing_options().expect("indexed");
+            assert_eq!(idx.index_option(), IndexRecordOption::WithFreqs);
+            assert!(!idx.fieldnorms());
+            assert!(opts.is_stored());
+        }
+        let content = text_opts(fields.content);
+        let content_idx = content.get_indexing_options().expect("content indexed");
+        assert_eq!(
+            content_idx.index_option(),
+            IndexRecordOption::WithFreqsAndPositions
+        );
+        assert!(content_idx.fieldnorms(), "content: нормы нужны для BM25");
+        assert!(content.is_stored());
+        assert!(
+            !text_opts(fields.key).is_stored(),
+            "key не хранится в docstore"
+        );
+        assert!(!text_opts(fields.path_lc).is_stored());
+        assert!(!text_opts(fields.ext).is_stored());
+        assert!(
+            text_opts(fields.category).is_stored(),
+            "category нужна SearchHit"
+        );
+    }
+
+    #[test]
+    fn v2_rebuild_from_v1_docstore_preserves_phrase_and_category() {
+        let base = std::env::temp_dir().join(format!(
+            "poiskovik_v2_rebuild_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_root = base.join("current");
+        let new_root = base.join("next");
+        let old_path = old_root.join("tantivy");
+        std::fs::create_dir_all(&old_path).unwrap();
+
+        // Схема v1 (как в индексе до V2): все текстовые поля с позициями,
+        // path/name/title с fieldnorms, key в docstore.
+        let text = TextOptions::default()
+            .set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(TOKENIZER)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            )
+            .set_stored();
+        let mut b = Schema::builder();
+        let okey = b.add_text_field("key", tantivy::schema::STRING | tantivy::schema::STORED);
+        let opath = b.add_text_field("path", text.clone());
+        let opath_lc = b.add_text_field("path_lc", tantivy::schema::STRING);
+        let oname = b.add_text_field("name", text.clone());
+        let otitle = b.add_text_field("title", text.clone());
+        let ocontent = b.add_text_field("content", text);
+        let oext = b.add_text_field("ext", tantivy::schema::STRING);
+        let ocategory = b.add_text_field("category", tantivy::schema::STRING);
+        let ohash = b.add_u64_field("hash", tantivy::schema::FAST | tantivy::schema::STORED);
+        let osize = b.add_u64_field("size", tantivy::schema::FAST | tantivy::schema::STORED);
+        let omtime = b.add_i64_field("mtime", tantivy::schema::FAST | tantivy::schema::STORED);
+        let old_index = Index::create_in_dir(&old_path, b.build()).unwrap();
+        register_tokenizer(&old_index);
+
+        let p1 = "C:\\docs\\old_phrase.txt".to_string();
+        let p2 = "C:\\docs\\old_gap.txt".to_string();
+        let add_old = |writer: &tantivy::IndexWriter, path: &String, content: &str, hash: u64| {
+            let key = doc_key(path);
+            let mut td = TantivyDocument::default();
+            td.add_text(okey, &key);
+            td.add_text(opath, path);
+            td.add_text(opath_lc, path.to_lowercase());
+            let name = path.rsplit('\\').next().unwrap();
+            td.add_text(oname, name);
+            td.add_text(otitle, "Old Title");
+            td.add_text(ocontent, content);
+            td.add_text(oext, ext_of(name));
+            td.add_text(ocategory, "email");
+            td.add_u64(ohash, hash);
+            td.add_u64(osize, content.len() as u64);
+            td.add_i64(omtime, 42);
+            writer.add_document(td).unwrap();
+        };
+        {
+            let mut writer: tantivy::IndexWriter = old_index
+                .writer_with_num_threads(1, 32 * 1024 * 1024)
+                .unwrap();
+            add_old(&writer, &p1, "alphaone betatwo gamma", 111);
+            add_old(&writer, &p2, "alphaone inserted betatwo", 222);
+            writer.commit().unwrap();
+        }
+        drop(old_index);
+
+        let mut meta = crate::storage::DocInfoMap::new();
+        for (path, content_len, hash) in [(&p1, 22u64, 111u64), (&p2, 25u64, 222u64)] {
+            meta.insert(
+                path.clone(),
+                crate::storage::DocInfo {
+                    file_name: path.rsplit('\\').next().unwrap().to_string(),
+                    title: "Old Title".to_string(),
+                    category: "email".to_string(),
+                    size: content_len,
+                    mtime_ms: 42,
+                    hash,
+                },
+            );
+        }
+        // Лишняя устаревшая запись в docs_meta должна быть удалена prune'ом.
+        meta.insert(
+            "C:\\docs\\stale.txt".to_string(),
+            crate::storage::DocInfo {
+                file_name: "stale.txt".to_string(),
+                title: String::new(),
+                category: "file".to_string(),
+                size: 1,
+                mtime_ms: 1,
+                hash: 1,
+            },
+        );
+
+        let rep = rebuild_v2_index(&old_root, &new_root, &mut meta).expect("пересборка v2");
+        assert_eq!(rep.documents, 2);
+        assert_eq!(rep.source_documents, 2);
+        assert_eq!(rep.segments_before, 1);
+        assert_eq!(rep.segments_after, 1);
+        assert_eq!(meta.len(), 2, "устаревший путь удалён");
+        assert!(!meta.contains_key("C:\\docs\\stale.txt"));
+
+        let engine = TantivyEngine::open(&new_root).expect("кандидат открывается");
+        let hits = engine.search(
+            "\"alphaone betatwo\"",
+            &SearchOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 1, "фраза найдена только в adjacent: {hits:?}");
+        assert_eq!(hits[0].path, p1);
+        assert_eq!(
+            hits[0].category,
+            Category::Email,
+            "category взята из docs_meta"
+        );
+        let hits_gap = engine.search(
+            "\"alphaone inserted betatwo\"",
+            &SearchOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits_gap.len(), 1);
+        assert_eq!(hits_gap[0].path, p2);
+        drop(engine);
+
+        // Повторный запуск видит завершённый чекпоинт и не плодит дубли.
+        let rep2 = rebuild_v2_index(&old_root, &new_root, &mut meta).expect("повтор v2");
+        assert_eq!(rep2.resumed_from, 2, "чекпоинт завершённой сборки");
+        assert_eq!(rep2.documents, 2);
+        assert_eq!(
+            TantivyEngine::open(&new_root).expect("кандидат").len(),
+            2,
+            "повторная сборка не должна дублировать документы"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

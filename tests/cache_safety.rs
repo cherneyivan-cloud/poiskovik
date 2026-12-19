@@ -451,3 +451,125 @@ fn v1_cli_optimize_backs_up_legacy_compresses_meta_and_keeps_search() {
     assert!(has_path_suffix(&hits, "optimize_note.txt"));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v2_cli_rebuild_preserves_contract_and_supports_promote_rollback() {
+    let base = temp_dir("v2");
+    let corpus = base.join("corpus");
+    let current = base.join("current");
+    let next = base.join("next");
+    let backup = base.join("backup");
+    let failed = base.join("failed");
+    build_duplicate_corpus(&corpus);
+    let (ok, out, err) = index_dir(&current, &corpus);
+    assert!(ok, "индексация: {err}\n{out}");
+
+    let current_s = current.to_string_lossy().into_owned();
+    let next_s = next.to_string_lossy().into_owned();
+    let backup_s = backup.to_string_lossy().into_owned();
+    let failed_s = failed.to_string_lossy().into_owned();
+
+    // Занятый писателем текущий индекс: сборка кандидата отменяется.
+    {
+        let lock = poiskovik::storage::IndexLock::try_acquire(&current)
+            .unwrap()
+            .expect("lock");
+        let (ok, _, err) = run(&[
+            "--index-dir",
+            &current_s,
+            "prepare-v2",
+            "--next-dir",
+            &next_s,
+        ]);
+        assert!(!ok, "prepare-v2 не должен идти при занятом индексе");
+        assert!(
+            err.contains("занят") || err.contains("останов"),
+            "err={err}"
+        );
+        drop(lock);
+    }
+
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &current_s,
+        "prepare-v2",
+        "--next-dir",
+        &next_s,
+    ]);
+    assert!(ok, "prepare-v2: {err}\n{out}");
+    assert!(out.contains("Кандидат v2 готов"), "вывод: {out}");
+    assert!(out.contains("сегментов"), "вывод: {out}");
+
+    // Контракт поиска на кандидате: фраза, дубликаты, точное имя.
+    let hits = search_json(&next, "\"alphaone betatwo\"");
+    assert!(has_path_suffix(&hits, "adjacent.txt"));
+    assert!(
+        !has_path_suffix(&hits, "gap.txt"),
+        "фраза на кандидате v2 не должна находить вставку: {hits:?}"
+    );
+    let hits = search_json(&next, "contentcopy");
+    assert!(hits.iter().any(|h| {
+        h["copies"].as_u64().unwrap_or(0) >= 2
+            && h["duplicate_paths"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+    }));
+    let hits = search_json(&next, "1695.20-ТКР1.1.3.pdf");
+    assert!(has_path_suffix(&hits, "1695.20-ТКР1.1.3.pdf"));
+
+    let old_keys: Vec<String> = poiskovik::storage::load_docs_meta(&current)
+        .keys()
+        .cloned()
+        .collect();
+    let new_keys: Vec<String> = poiskovik::storage::load_docs_meta(&next)
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(old_keys.len(), new_keys.len(), "число путей в docs_meta");
+    assert!(
+        old_keys.iter().all(|k| new_keys.contains(k)),
+        "пути docs_meta сохранены"
+    );
+    assert!(next.join("docs_meta.bin").exists());
+    assert_eq!(
+        &std::fs::read(next.join("docs_meta.bin")).unwrap()[..8],
+        b"GDDMETA2"
+    );
+
+    // Переключение current -> backup, next -> current.
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &current_s,
+        "promote-v2",
+        "--next-dir",
+        &next_s,
+        "--backup-dir",
+        &backup_s,
+    ]);
+    assert!(ok, "promote-v2: {err}\n{out}");
+    assert!(backup.exists(), "бэкап старого индекса создан");
+    assert!(!next.exists(), "кандидат переехал в current");
+    assert!(has_path_suffix(
+        &search_json(&current, "contentcopy"),
+        "zebracopyone.txt"
+    ));
+
+    // Откат backup -> current, текущий (v2) сохраняется в failed.
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &current_s,
+        "rollback-v2",
+        "--backup-dir",
+        &backup_s,
+        "--failed-dir",
+        &failed_s,
+    ]);
+    assert!(ok, "rollback-v2: {err}\n{out}");
+    assert!(failed.exists(), "откатываемый каталог сохранён");
+    assert!(!backup.exists(), "бэкап вернулся в current");
+    assert!(has_path_suffix(
+        &search_json(&current, "contentcopy"),
+        "zebracopyone.txt"
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+}

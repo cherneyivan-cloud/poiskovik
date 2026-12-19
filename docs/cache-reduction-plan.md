@@ -251,3 +251,26 @@ p95; размер в целевом диапазоне; откат на `index.b
 - Пилот на живом индексе не запускался деструктивно: активный процесс
   индексатора продолжает работу; команду `optimize` следует выполнять только
   после штатной остановки GUI/watcher, на бэкапе и с проверкой поиска.
+
+### Этап 2 (V2) — реализован и проверен (0.2.47)
+
+- Схема Tantivy v2: `path/name/title` — `WithFreqs` без позиций и fieldnorms;
+  `content` — `WithFreqsAndPositions` (фразы и `AROUND` сохранены); `key` не
+  хранится в docstore; `category` хранится компактно и возвращается в
+  `SearchHit`; пустой или совпадающий с именем файла `title` не дублируется.
+- `tantivy_engine::rebuild_v2_index` собирает кандидат из старого docstore и
+  `docs_meta` без чтения исходных файлов: батчи с чекпоинтом
+  `poiskovik-v2.checkpoint` (возобновление после прерывания), prune устаревших
+  путей `docs_meta`, слияние сегментов в один, GC и проверка числа документов.
+- `storage::build_v2_candidate` / `promote_v2_candidate` /
+  `rollback_v2_candidate` и CLI `prepare-v2`, `promote-v2`, `rollback-v2`:
+  проверка `IndexLock`, атомарная замена `current/next/backup` с автооткатом
+  при ошибке, сохранение откатываемого каталога в `failed`.
+- Проверки: `schema_v2_hygiene_options_keep_content_positions`,
+  `v2_rebuild_from_v1_docstore_preserves_phrase_and_category` (включая повтор
+  с чекпоинтом), `v2_cli_rebuild_preserves_contract_and_supports_promote_rollback`;
+  полный набор 328 тестов и clippy `-D warnings` проходят.
+- Боевой индекс не переключался автоматически: для миграции нужно остановить
+  GUI/watcher и выполнить `prepare-v2` (кандидат в отдельном каталоге),
+  проверить поиск/metrics на кандидате, затем `promote-v2` (старый индекс —
+  в бэкапе) и при необходимости `rollback-v2`.

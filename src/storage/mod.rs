@@ -554,6 +554,169 @@ pub fn optimize_cache(dir: &Path, backup_dir: &Path) -> Result<OptimizeReport, S
     })
 }
 
+/// Отчёт сборки кандидата схемы v2 (V2).
+#[derive(Debug, Clone)]
+pub struct V2BuildReport {
+    pub documents: usize,
+    pub source_documents: u64,
+    pub resumed_from: u64,
+    pub segments_before: usize,
+    pub segments_after: usize,
+    pub batches: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+fn ensure_distinct_paths(a: &Path, b: &Path, what: &str) -> Result<(), String> {
+    if a == b || a.starts_with(b) || b.starts_with(a) {
+        return Err(format!(
+            "{what}: каталоги должны быть раздельными ({})",
+            a.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Этап V2: собирает кандидат индекса в схеме v2 в `next` из старого
+/// Tantivy docstore + `docs_meta` (исходные файлы не читаются). Текущий индекс
+/// не изменяется; писатель должен быть остановлен (проверяется `IndexLock`).
+pub fn build_v2_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, String> {
+    ensure_distinct_paths(current, next, "кандидат v2")?;
+    if !current.join("tantivy").join("meta.json").exists() {
+        return Err("текущий Tantivy-индекс не найден".to_string());
+    }
+    let _cur_lock = IndexLock::try_acquire(current)
+        .map_err(|e| format!("блокировка текущего индекса: {e}"))?
+        .ok_or("текущий индекс занят другим процессом (GUI/watch) — остановите его")?;
+    let _next_lock = IndexLock::try_acquire(next)
+        .map_err(|e| format!("блокировка каталога кандидата: {e}"))?
+        .ok_or("каталог кандидата занят другим процессом")?;
+    let bytes_before = dir_total_bytes(current);
+    let mut meta = load_docs_meta(current);
+    let rebuild = crate::search::tantivy_engine::rebuild_v2_index(current, next, &mut meta)?;
+
+    // Метаданные кандидата: актуальная карта (после prune по docstore),
+    // сжатый формат GDDMETA2 и служебные настройки/контейнеры.
+    save_docs_meta(next, &meta).map_err(|e| format!("docs_meta кандидата: {e}"))?;
+    for name in [
+        "docs_containers.bin",
+        "docs_containers.log",
+        "settings.json",
+        "roots.json",
+        "scan_candidates.bin",
+        "scan_journal.bin",
+        "dwg_skipped.log",
+        "pdf_skipped.log",
+    ] {
+        let src = current.join(name);
+        if src.exists() {
+            fs::copy(&src, next.join(name)).map_err(|e| format!("копирование {name}: {e}"))?;
+        }
+    }
+    let tantivy_bytes = dir_total_bytes(&next.join("tantivy"));
+    update_index_summary(next, meta.len(), tantivy_bytes)
+        .map_err(|e| format!("meta.json кандидата: {e}"))?;
+    let _ = fs::remove_file(next.join("poiskovik-v2.checkpoint"));
+    let _ = fs::remove_file(next.join(LOCK_FILE));
+    if crate::search::tantivy_engine::TantivyEngine::open(next).is_none() {
+        return Err("кандидат v2 не открывается после сборки".to_string());
+    }
+    let meta_after = load_docs_meta(next).len();
+    if meta_after != rebuild.documents {
+        return Err(format!(
+            "кандидат v2: docs_meta {meta_after}, документов в Tantivy {}",
+            rebuild.documents
+        ));
+    }
+    let bytes_after = dir_total_bytes(next);
+    Ok(V2BuildReport {
+        documents: rebuild.documents,
+        source_documents: rebuild.source_documents,
+        resumed_from: rebuild.resumed_from,
+        segments_before: rebuild.segments_before,
+        segments_after: rebuild.segments_after,
+        batches: rebuild.batches,
+        bytes_before,
+        bytes_after,
+    })
+}
+
+/// Атомарно переключает `current -> backup`, `next -> current`; при ошибке
+/// возвращает исходный каталог на место. Требует остановленного писателя.
+pub fn promote_v2_candidate(current: &Path, next: &Path, backup: &Path) -> Result<(), String> {
+    ensure_distinct_paths(current, next, "переключение v2")?;
+    ensure_distinct_paths(current, backup, "бэкап v2")?;
+    ensure_distinct_paths(next, backup, "бэкап v2")?;
+    if !current.exists() {
+        return Err("текущий индекс не найден".to_string());
+    }
+    if !next.exists() {
+        return Err("каталог кандидата не найден".to_string());
+    }
+    if backup.exists() {
+        return Err(format!(
+            "каталог бэкапа уже существует: {}",
+            backup.display()
+        ));
+    }
+    // Проверяем, что никто не держит блокировку текущего/нового индекса, и
+    // сразу отпускаем файлы перед rename каталогов (Windows).
+    for (dir, what) in [(current, "текущий"), (next, "кандидат")] {
+        let held =
+            IndexLock::try_acquire(dir).map_err(|e| format!("блокировка {what} индекса: {e}"))?;
+        if held.is_none() {
+            return Err(format!("{what} индекс занят другим процессом"));
+        }
+    }
+    if crate::search::tantivy_engine::TantivyEngine::open(next).is_none() {
+        return Err("кандидат v2 не открывается — переключение отменено".to_string());
+    }
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("каталог бэкапа: {e}"))?;
+    }
+    fs::rename(current, backup).map_err(|e| format!("current -> backup: {e}"))?;
+    if let Err(e) = fs::rename(next, current) {
+        let _ = fs::rename(backup, current);
+        return Err(format!("next -> current: {e}"));
+    }
+    if crate::search::tantivy_engine::TantivyEngine::open(current).is_none() {
+        let _ = fs::rename(current, next);
+        let _ = fs::rename(backup, current);
+        return Err("новый индекс не открывается после переключения — выполнен откат".to_string());
+    }
+    Ok(())
+}
+
+/// Откат V2: `current -> failed`, `backup -> current`. `failed` сохраняет
+/// неудачный кандидат/новый индекс для разбора, не удаляя его.
+pub fn rollback_v2_candidate(current: &Path, backup: &Path, failed: &Path) -> Result<(), String> {
+    ensure_distinct_paths(current, backup, "откат v2")?;
+    ensure_distinct_paths(current, failed, "откат v2")?;
+    ensure_distinct_paths(backup, failed, "откат v2")?;
+    if !backup.exists() {
+        return Err("бэкап v2 не найден".to_string());
+    }
+    if failed.exists() {
+        return Err(format!(
+            "каталог failed уже существует: {}",
+            failed.display()
+        ));
+    }
+    if current.exists() {
+        fs::rename(current, failed).map_err(|e| format!("current -> failed: {e}"))?;
+    }
+    if let Err(e) = fs::rename(backup, current) {
+        if failed.exists() {
+            let _ = fs::rename(failed, current);
+        }
+        return Err(format!("backup -> current: {e}"));
+    }
+    if crate::search::tantivy_engine::TantivyEngine::open(current).is_none() {
+        return Err("после отката индекс не открывается".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct ScanListMeta {
     roots: Vec<String>,

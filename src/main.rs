@@ -154,6 +154,30 @@ enum Command {
         #[arg(value_parser = ["on", "off", "status"])]
         action: String,
     },
+    /// Этап V2: собрать кандидат индекса со схемой v2 и merge/GC.
+    PrepareV2 {
+        /// Каталог кандидата (отдельный от текущего индекса).
+        #[arg(long)]
+        next_dir: String,
+    },
+    /// Этап V2: атомарно переключить current -> backup, next -> current.
+    PromoteV2 {
+        /// Каталог собранного кандидата.
+        #[arg(long)]
+        next_dir: String,
+        /// Каталог бэкапа старого индекса.
+        #[arg(long)]
+        backup_dir: String,
+    },
+    /// Этап V2: откат backup -> current (текущий уходит в failed).
+    RollbackV2 {
+        /// Каталог бэкапа старого индекса.
+        #[arg(long)]
+        backup_dir: String,
+        /// Куда перенести откатываемый текущий каталог.
+        #[arg(long)]
+        failed_dir: String,
+    },
     /// Этап V1: бэкап легаси, сжатие служебных метаданных, GC сиротских сегментов.
     Optimize {
         /// Каталог вне индекса для резервных копий удаляемых легаси-файлов.
@@ -665,6 +689,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             import,
             json,
         } => run_cache(cache_dir.as_deref(), limit, assets, import, json, &dir),
+        Command::PrepareV2 { next_dir } => run_prepare_v2(&dir, &next_dir),
+        Command::PromoteV2 {
+            next_dir,
+            backup_dir,
+        } => run_promote_v2(&dir, &next_dir, &backup_dir),
+        Command::RollbackV2 {
+            backup_dir,
+            failed_dir,
+        } => run_rollback_v2(&dir, &backup_dir, &failed_dir),
         Command::Autostart { action } => run_autostart(&action, &dir),
         Command::Optimize { backup_dir } => run_optimize(&dir, &backup_dir),
         Command::Pst {
