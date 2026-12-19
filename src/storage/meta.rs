@@ -35,7 +35,10 @@ pub(super) const DOCS_META_FILE: &str = "docs_meta.bin";
 pub(super) const DOCS_META_LOG: &str = "docs_meta.log";
 /// Заголовок версии `docs_meta.bin`; старые файлы без заголовка читаются как
 /// legacy-формат (первое u64 — сразу количество записей).
-pub(super) const DOCS_META_MAGIC: [u8; 8] = *b"GDDMETA1";
+/// Магия нового сжатого формата `docs_meta.bin` (GDDMETA2, zlib).
+pub(super) const DOCS_META_MAGIC: [u8; 8] = *b"GDDMETA2";
+/// Магия прежнего несжатого формата (читается для обратной совместимости).
+const DOCS_META_LEGACY_MAGIC: [u8; 8] = *b"GDDMETA1";
 /// Журнал операций вотчера (upsert/delete в порядке применения). Отдельный от
 /// `docs_meta.log` (там исторически только upsert'ы): старые журналы читаются
 /// первыми, затем операции применяются по порядку.
@@ -215,33 +218,54 @@ struct DocMetaRef<'a> {
 ///
 /// База читается потоково, запись за записью — без промежуточного `Vec<DocMeta>`
 /// (на 5 млн документов это экономит несколько гигабайт пиковой памяти).
+/// Открывает поток с базовыми метаданными: распаковывает GDDMETA2 (zlib)
+/// или возвращает сырой поток старого `GDDMETA1`/legacy-без-magic.
+fn open_docs_meta_base(dir: &Path) -> Option<Box<dyn Read>> {
+    let mut file = File::open(dir.join(DOCS_META_FILE)).ok()?;
+    let mut first = [0u8; 8];
+    file.read_exact(&mut first).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    if first == DOCS_META_MAGIC {
+        // Magic уже прочитан — пропускаем его для zlib-декодера.
+        file.seek(SeekFrom::Start(8)).ok()?;
+        Some(Box::new(ZlibDecoder::new(file)))
+    } else {
+        Some(Box::new(file))
+    }
+}
+
+/// Читает записи базового файла (внутри — прежний формат GDDMETA1/count).
+fn read_docs_meta_base<R: Read>(mut reader: R, sink: &mut dyn FnMut(DocMeta)) {
+    let mut first = [0u8; 8];
+    if reader.read_exact(&mut first).is_err() {
+        return;
+    }
+    let count = if first == DOCS_META_LEGACY_MAGIC || first == DOCS_META_MAGIC {
+        let mut len_bytes = [0u8; 8];
+        if reader.read_exact(&mut len_bytes).is_ok() {
+            u64::from_le_bytes(len_bytes)
+        } else {
+            0
+        }
+    } else {
+        u64::from_le_bytes(first)
+    };
+    for _ in 0..count {
+        match bincode::deserialize_from::<_, DocMeta>(&mut reader) {
+            Ok(meta) => sink(meta),
+            Err(_) => break,
+        }
+    }
+}
+
+/// Загружает метаданные документов (база + log + ops для совместимости).
 pub fn load_docs_meta(dir: &Path) -> DocInfoMap {
     let mut map: DocInfoMap = std::collections::HashMap::new();
-    if let Ok(file) = File::open(dir.join(DOCS_META_FILE)) {
-        let mut reader = BufReader::new(file);
-        let mut first = [0u8; 8];
-        if reader.read_exact(&mut first).is_ok() {
-            let count = if first == DOCS_META_MAGIC {
-                let mut len_bytes = [0u8; 8];
-                if reader.read_exact(&mut len_bytes).is_ok() {
-                    u64::from_le_bytes(len_bytes)
-                } else {
-                    0
-                }
-            } else {
-                u64::from_le_bytes(first)
-            };
-            map.reserve(count.min(10_000_000) as usize);
-            for _ in 0..count {
-                match bincode::deserialize_from::<_, DocMeta>(&mut reader) {
-                    Ok(meta) => {
-                        let info = DocInfo::from_meta(&meta);
-                        map.insert(meta.path, info);
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
+    if let Some(reader) = open_docs_meta_base(dir) {
+        read_docs_meta_base(reader, &mut |meta| {
+            let info = DocInfo::from_meta(&meta);
+            map.insert(meta.path, info);
+        });
     }
     if let Ok(file) = File::open(dir.join(DOCS_META_LOG)) {
         let mut reader = BufReader::new(file);
@@ -366,7 +390,9 @@ pub fn save_docs_meta(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
         let file = File::create(&tmp)?;
         let mut writer = BufWriter::new(file);
         writer.write_all(&DOCS_META_MAGIC)?;
-        writer.write_all(&(map.len() as u64).to_le_bytes())?;
+        let mut encoder = ZlibEncoder::new(writer, Compression::default());
+        encoder.write_all(&DOCS_META_LEGACY_MAGIC)?;
+        encoder.write_all(&(map.len() as u64).to_le_bytes())?;
         for (path, info) in map {
             let record = DocMetaRef {
                 path,
@@ -377,9 +403,10 @@ pub fn save_docs_meta(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
                 mtime_ms: info.mtime_ms,
                 hash: info.hash,
             };
-            bincode::serialize_into(&mut writer, &record)
+            bincode::serialize_into(&mut encoder, &record)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
+        let mut writer = encoder.finish()?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
     }
@@ -387,6 +414,14 @@ pub fn save_docs_meta(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
     let _ = fs::remove_file(dir.join(DOCS_META_LOG));
     let _ = fs::remove_file(dir.join(DOCS_META_OPS));
     Ok(())
+}
+
+/// Переупаковывает живые метаданные в сжатый GDDMETA2 и удаляет старые
+/// `docs_meta.log`/`docs_meta.ops`. Возвращает число документов.
+pub fn compact_docs_meta(dir: &Path) -> io::Result<usize> {
+    let map = load_docs_meta(dir);
+    save_docs_meta(dir, &map)?;
+    Ok(map.len())
 }
 
 /// Считает документы по префиксам путей (корням) потоково по `docs_meta` —
@@ -449,31 +484,12 @@ pub fn count_meta_by_prefix(dir: &Path, prefixes: &[String]) -> Vec<usize> {
             }
         }
     }
-    if let Ok(file) = File::open(dir.join(DOCS_META_FILE)) {
-        let mut reader = BufReader::new(file);
-        let mut first = [0u8; 8];
-        if reader.read_exact(&mut first).is_ok() {
-            let count = if first == DOCS_META_MAGIC {
-                let mut len_bytes = [0u8; 8];
-                if reader.read_exact(&mut len_bytes).is_ok() {
-                    u64::from_le_bytes(len_bytes)
-                } else {
-                    0
-                }
-            } else {
-                u64::from_le_bytes(first)
-            };
-            for _ in 0..count {
-                match bincode::deserialize_from::<_, DocMeta>(&mut reader) {
-                    Ok(meta) => {
-                        if !finals.contains_key(&meta.path) {
-                            count_one(&meta.path, &mut counts);
-                        }
-                    }
-                    Err(_) => break,
-                }
+    if let Some(base) = open_docs_meta_base(dir) {
+        read_docs_meta_base(base, &mut |meta| {
+            if !finals.contains_key(&meta.path) {
+                count_one(&meta.path, &mut counts);
             }
-        }
+        });
     }
     if let Ok(file) = File::open(dir.join(DOCS_META_LOG)) {
         let mut reader = BufReader::new(file);

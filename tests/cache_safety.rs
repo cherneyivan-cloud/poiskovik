@@ -342,3 +342,112 @@ fn v1_cleanup_of_legacy_service_files_keeps_search_working() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v1_cli_optimize_backs_up_legacy_compresses_meta_and_keeps_search() {
+    let base = temp_dir("optimize");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    let backup = base.join("backup");
+    std::fs::create_dir_all(&corpus).unwrap();
+    let file = corpus.join("optimize_note.txt");
+    std::fs::write(&file, "optimizecachemarker").unwrap();
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "индексация: {err}\n{out}");
+
+    // Имитируем легаси-файлы существующего индекса и старый log-журнал.
+    std::fs::write(index.join("index.bin"), b"legacy index").unwrap();
+    std::fs::write(index.join("tantivy_manifest.bin"), b"legacy manifest").unwrap();
+    std::fs::write(index.join("tantivy_hashes.bin"), b"legacy hashes").unwrap();
+    let roots = vec![corpus.to_string_lossy().into_owned()];
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let scan_meta = serde_json::json!({
+        "roots": roots,
+        "saved_at_ms": now_ms,
+        "files": 1,
+    });
+    std::fs::write(
+        index.join("scan_candidates.json"),
+        serde_json::to_vec(&scan_meta).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        index.join("scan_candidates.txt"),
+        file.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    let before = poiskovik::storage::load_docs_meta(&index);
+    let key = before
+        .keys()
+        .find(|k| k.ends_with("optimize_note.txt"))
+        .cloned()
+        .expect("путь в docs_meta");
+    let info = &before[&key];
+    poiskovik::storage::append_docs_meta(
+        &index,
+        &[poiskovik::storage::DocMeta {
+            path: key.clone(),
+            file_name: info.file_name.clone(),
+            title: info.title.clone(),
+            category: info.category.clone(),
+            size: info.size,
+            mtime_ms: 999_999,
+            hash: info.hash,
+        }],
+    )
+    .unwrap();
+    assert!(index.join("docs_meta.log").exists());
+
+    let index_s = index.to_string_lossy().into_owned();
+    let backup_s = backup.to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &index_s,
+        "optimize",
+        "--backup-dir",
+        &backup_s,
+    ]);
+    assert!(ok, "optimize: {err}\n{out}");
+    assert!(out.contains("Оптимизация кеша"), "вывод: {out}");
+
+    // Легаси удалены из активного индекса и сохранены в бэкапе.
+    for name in [
+        "index.bin",
+        "tantivy_manifest.bin",
+        "tantivy_hashes.bin",
+        "scan_candidates.txt",
+        "scan_candidates.json",
+        "docs_meta.log",
+    ] {
+        assert!(
+            !index.join(name).exists(),
+            "легаси {name} удалён из индекса"
+        );
+        assert!(
+            backup.join(name).exists(),
+            "легаси {name} сохранён в бэкапе"
+        );
+    }
+    assert!(backup.join("docs_meta.bin").exists());
+    assert!(index.join("scan_candidates.bin").exists());
+    let scan_loaded =
+        poiskovik::storage::load_scan_list(&index, &roots, 60_000).expect("сжатый список обхода");
+    assert_eq!(scan_loaded, vec![file.clone()]);
+    assert!(out.contains("scan_candidates.bin"), "вывод: {out}");
+    let meta_bytes = std::fs::read(index.join("docs_meta.bin")).unwrap();
+    assert_eq!(&meta_bytes[..8], b"GDDMETA2", "docs_meta в сжатом формате");
+    let after = poiskovik::storage::load_docs_meta(&index);
+    assert_eq!(after.len(), before.len());
+    assert_eq!(
+        after[&key].mtime_ms, 999_999,
+        "актуальные данные из docs_meta.log перенесены в базу"
+    );
+
+    // Поиск и метаданные работают после очистки и GC.
+    let hits = search_json(&index, "optimizecachemarker");
+    assert!(has_path_suffix(&hits, "optimize_note.txt"));
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -505,6 +505,47 @@ pub(super) fn run_history(
 }
 
 /// Управление автозапуском при входе (Windows: `HKCU\...\CurrentVersion\Run`).
+/// Этап V1 плана снижения размера кеша: бэкап легаси-файлов, перепаковка
+/// `docs_meta` в сжатый GDDMETA2, удаление устаревших служебных файлов и GC
+/// сиротских сегментов Tantivy. Индекс должен быть не занят другим процессом.
+pub(super) fn run_optimize(
+    dir: &std::path::Path,
+    backup_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let backup = std::path::PathBuf::from(backup_dir);
+    match storage::optimize_cache(dir, &backup) {
+        Ok(rep) => {
+            println!(
+                "Оптимизация кеша: {} документов в docs_meta; {:.2} МиБ -> {:.2} МиБ",
+                rep.docs_meta_docs,
+                rep.total_before as f64 / (1024.0 * 1024.0),
+                rep.total_after as f64 / (1024.0 * 1024.0)
+            );
+            if rep.migrated_scan_files > 0 {
+                println!(
+                    "Список обхода сжат в scan_candidates.bin: {} файл(ов)",
+                    rep.migrated_scan_files
+                );
+            }
+            println!("Бэкап: {}", rep.backup_dir.display());
+            if !rep.backed_up.is_empty() {
+                println!("Скопировано в бэкап: {} файл(ов)", rep.backed_up.len());
+            }
+            if !rep.removed_legacy.is_empty() {
+                println!(
+                    "Удалено из активного индекса: {}",
+                    rep.removed_legacy.join(", ")
+                );
+            }
+            if rep.tantivy_gc {
+                println!("GC сиротских сегментов Tantivy выполнен");
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn run_autostart(
     action: &str,
     dir: &std::path::Path,

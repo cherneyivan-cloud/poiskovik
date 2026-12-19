@@ -312,6 +312,27 @@ pub struct TantivyEngine {
 impl TantivyEngine {
     /// Открывает индекс; `None`, если индекса ещё нет или схема не подходит.
     /// Манифест при старте не читается — на 5 млн документов это гигабайты JSON.
+    /// Удаляет осиротевшие файлы сегментов, не входящие в текущий `meta.json`.
+    /// Безопасно только при отсутствии активного писателя (вызывающий держит
+    /// `storage::IndexLock`).
+    pub fn garbage_collect(dir: &Path) -> Result<(), String> {
+        let path = index_path(dir);
+        if !path.join("meta.json").exists() {
+            return Err("Tantivy index не найден".to_string());
+        }
+        let index = Index::open_in_dir(&path).map_err(|e| e.to_string())?;
+        register_tokenizer(&index);
+        let writer: tantivy::IndexWriter = index
+            .writer_with_num_threads(1, 32 * 1024 * 1024)
+            .map_err(|e| e.to_string())?;
+        writer
+            .garbage_collect_files()
+            .wait()
+            .map_err(|e| e.to_string())?;
+        writer.wait_merging_threads().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn open(dir: &Path) -> Option<Self> {
         let path = index_path(dir);
         if !path.join("meta.json").exists() {

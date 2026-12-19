@@ -154,6 +154,12 @@ enum Command {
         #[arg(value_parser = ["on", "off", "status"])]
         action: String,
     },
+    /// Этап V1: бэкап легаси, сжатие служебных метаданных, GC сиротских сегментов.
+    Optimize {
+        /// Каталог вне индекса для резервных копий удаляемых легаси-файлов.
+        #[arg(long)]
+        backup_dir: String,
+    },
     /// Почта Outlook из PST/OST: показать или импортировать в индекс.
     Pst {
         /// Путь к .pst/.ost.
@@ -660,6 +666,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => run_cache(cache_dir.as_deref(), limit, assets, import, json, &dir),
         Command::Autostart { action } => run_autostart(&action, &dir),
+        Command::Optimize { backup_dir } => run_optimize(&dir, &backup_dir),
         Command::Pst {
             file,
             limit,

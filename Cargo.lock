@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "poiskovik"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "acadrust",
  "arc-swap",

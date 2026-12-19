@@ -10,10 +10,13 @@
 
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 
 use bincode::Options;
@@ -36,6 +39,9 @@ const POSTINGS_FILE: &str = "postings.bin";
 /// Список файлов незавершённого скана: при следующем запуске не нужно обходить дерево.
 const SCAN_LIST_FILE: &str = "scan_candidates.txt";
 const SCAN_LIST_META: &str = "scan_candidates.json";
+/// Сжатый бинарный список кандидатов с magic/контрольной суммой (V1).
+const SCAN_LIST_BIN: &str = "scan_candidates.bin";
+const SCAN_LIST_MAGIC: [u8; 8] = *b"GDSCAN02";
 /// Журнал документов незавершённого скана (дописывается по ходу разбора).
 const JOURNAL_FILE: &str = "scan_journal.bin";
 /// Замок записи индекса (межпроцессная блокировка).
@@ -412,6 +418,142 @@ pub fn merge_partial(scanned: Vec<Document>, previous: Vec<Document>) -> Vec<Doc
 }
 
 /// Метаданные списка файлов незавершённого скана.
+#[derive(Debug, Clone)]
+pub struct OptimizeReport {
+    pub backup_dir: PathBuf,
+    pub backed_up: Vec<(String, u64)>,
+    pub removed_legacy: Vec<String>,
+    pub docs_meta_docs: usize,
+    pub migrated_scan_files: usize,
+    pub total_before: u64,
+    pub total_after: u64,
+    pub tantivy_gc: bool,
+}
+
+/// Переводит старый текстовый `scan_candidates.txt/json` в сжатый GDSCAN02,
+/// сохраняя кэш обхода. При повреждённом/пустом файле возвращает None —
+/// старые файлы тогда просто уйдут в бэкап и будет выполнен свежий обход.
+fn migrate_legacy_scan_list(dir: &Path) -> Option<usize> {
+    let bytes = fs::read(dir.join(SCAN_LIST_META)).ok()?;
+    let meta: ScanListMeta = serde_json::from_slice(&bytes).ok()?;
+    let file = fs::File::open(dir.join(SCAN_LIST_FILE)).ok()?;
+    let files: Vec<PathBuf> = std::io::BufRead::lines(BufReader::new(file))
+        .map_while(|line| line.ok())
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if files.is_empty() && meta.files > 0 {
+        return None;
+    }
+    save_scan_list(dir, &meta.roots, &files).ok()?;
+    Some(files.len())
+}
+
+/// Считает суммарный размер файлов в каталоге (без рекурсии в `tantivy`).
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                total += dir_total_bytes(&path);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// Этап V1: с бэкапом убрать легаси-файлы, перепаковать `docs_meta` в
+/// сжатый GDDMETA2 и выполнить GC Tantivy. Требует остановленного писателя
+/// (проверяет `IndexLock`) и открывающегося Tantivy-индекса.
+pub fn optimize_cache(dir: &Path, backup_dir: &Path) -> Result<OptimizeReport, String> {
+    if backup_dir == dir || backup_dir.starts_with(dir) {
+        return Err("каталог бэкапа должен быть вне каталога индекса".to_string());
+    }
+    let _lock = IndexLock::try_acquire(dir)
+        .map_err(|e| format!("не удалось проверить блокировку индекса: {e}"))?
+        .ok_or("индекс занят другим процессом (GUI/watch) — остановите его")?;
+    if crate::search::tantivy_engine::TantivyEngine::open(dir).is_none() {
+        return Err("Tantivy-индекс не открывается — очистка отменена".to_string());
+    }
+    let report_before = dir_total_bytes(dir);
+    fs::create_dir_all(backup_dir).map_err(|e| format!("бэкап-каталог: {e}"))?;
+
+    // 1) Копируем всё, что будет изменено/удалено, ДО любых изменений.
+    const TO_BACKUP: &[&str] = &[
+        "docs_meta.bin",
+        "docs_meta.log",
+        "docs_meta.ops",
+        "index.bin",
+        "index.json",
+        "scan_candidates.txt",
+        "scan_candidates.json",
+        "scan_journal.bin",
+        "tantivy_manifest.bin",
+        "tantivy_manifest.json",
+        "tantivy_hashes.bin",
+    ];
+    let mut backed_up = Vec::new();
+    for name in TO_BACKUP {
+        let src = dir.join(name);
+        if !src.exists() {
+            continue;
+        }
+        let dst = backup_dir.join(name);
+        let size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        fs::copy(&src, &dst).map_err(|e| format!("бэкап {name}: {e}"))?;
+        backed_up.push(((*name).to_string(), size));
+    }
+
+    // 2) Кэш обхода из старого текстового формата — в сжатый GDSCAN02
+    // (копии старых файлов уже лежат в бэкапе).
+    let migrated_scan_files = migrate_legacy_scan_list(dir).unwrap_or(0);
+
+    // 3) Загружаем актуальные метаданные и сохраняем в сжатом GDDMETA2.
+    let docs_meta_docs = compact_docs_meta(dir).map_err(|e| format!("docs_meta: {e}"))?;
+
+    // 3) Убираем легаси-файлы из активного каталога (копии уже в бэкапе).
+    let mut removed_legacy = Vec::new();
+    for name in [
+        "index.bin",
+        "index.json",
+        "scan_candidates.txt",
+        "scan_candidates.json",
+        "scan_journal.bin",
+        "tantivy_manifest.bin",
+        "tantivy_manifest.json",
+        "tantivy_hashes.bin",
+        "docs_meta.log",
+        "docs_meta.ops",
+    ] {
+        let path = dir.join(name);
+        if path.exists() && fs::remove_file(&path).is_ok() {
+            removed_legacy.push(name.to_string());
+        }
+    }
+
+    // 4) GC осиротевших сегментов Tantivy (без merge/переиндексации).
+    crate::search::tantivy_engine::TantivyEngine::garbage_collect(dir)?;
+
+    // Проверяем, что индекс всё ещё открывается после операций.
+    if crate::search::tantivy_engine::TantivyEngine::open(dir).is_none() {
+        return Err("индекс не открылся после очистки".to_string());
+    }
+    let total_after = dir_total_bytes(dir);
+    Ok(OptimizeReport {
+        backup_dir: backup_dir.to_path_buf(),
+        backed_up,
+        removed_legacy,
+        docs_meta_docs,
+        migrated_scan_files,
+        total_before: report_before,
+        total_after,
+        tantivy_gc: true,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 struct ScanListMeta {
     roots: Vec<String>,
@@ -430,44 +572,137 @@ fn same_roots(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().map(|s| norm(s)).eq(b.iter().map(|s| norm(s)))
 }
 
-/// Запоминает найденные файлы, чтобы прерванный обход не повторялся с нуля.
+/// FNV-1a 64 для контрольной суммы потоковых служебных форматов.
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Запоминает найденные файлы в сжатом формате GDSCAN02 (zlib + checksum).
+///
+/// Формат: magic, saved_at_ms, roots, files_count, checksum, затем поток
+/// записей `[u32 len][UTF-8 path]`. Старые текстовые файлы удаляются только
+/// после успешной атомарной замены нового файла.
 pub fn save_scan_list(dir: &Path, roots: &[String], files: &[PathBuf]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let tmp = tmp_path(dir, SCAN_LIST_FILE);
+    let tmp = tmp_path(dir, SCAN_LIST_BIN);
+    let saved_at_ms = now_ms();
     {
         let file = File::create(&tmp)?;
-        let mut writer = BufWriter::new(file);
-        for path in files {
-            writer.write_all(path.to_string_lossy().as_bytes())?;
-            writer.write_all(b"\n")?;
+        let mut out = BufWriter::new(file);
+        out.write_all(&SCAN_LIST_MAGIC)?;
+        out.write_all(&saved_at_ms.to_le_bytes())?;
+        out.write_all(&(roots.len() as u32).to_le_bytes())?;
+        for root in roots {
+            let bytes = root.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "корень слишком длинный")
+            })?;
+            out.write_all(&len.to_le_bytes())?;
+            out.write_all(bytes)?;
         }
-        writer.flush()?;
+        out.write_all(&(files.len() as u64).to_le_bytes())?;
+        let checksum_pos = out.stream_position()?;
+        out.write_all(&[0u8; 8])?;
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut encoder = ZlibEncoder::new(out, Compression::default());
+        for path in files {
+            let text = path.to_string_lossy();
+            let bytes = text.as_bytes();
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "путь слишком длинный"))?;
+            let len_bytes = len.to_le_bytes();
+            hash = fnv1a_update(hash, &len_bytes);
+            hash = fnv1a_update(hash, bytes);
+            encoder.write_all(&len_bytes)?;
+            encoder.write_all(bytes)?;
+        }
+        let mut out = encoder.finish()?;
+        out.flush()?;
+        out.seek(SeekFrom::Start(checksum_pos))?;
+        out.write_all(&hash.to_le_bytes())?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
     }
-    fs::rename(&tmp, dir.join(SCAN_LIST_FILE))?;
-    let meta = ScanListMeta {
-        roots: roots.to_vec(),
-        saved_at_ms: now_ms(),
-        files: files.len() as u64,
-    };
-    let meta_tmp = tmp_path(dir, SCAN_LIST_META);
-    fs::write(
-        &meta_tmp,
-        serde_json::to_vec(&meta).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-    )?;
-    fs::rename(&meta_tmp, dir.join(SCAN_LIST_META))?;
+    fs::rename(&tmp, dir.join(SCAN_LIST_BIN))?;
+    let _ = fs::remove_file(dir.join(SCAN_LIST_FILE));
+    let _ = fs::remove_file(dir.join(SCAN_LIST_META));
     Ok(())
 }
 
-/// Читает список файлов незавершённого скана: только для тех же корней и не старше
-/// `max_age_ms`. Устаревший список отбрасывается (дерево могло сильно измениться).
-pub fn load_scan_list(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
+/// Читает сжатый список GDSCAN02; повреждение или несовпадение checksum/корней
+/// возвращает `None` (будет выполнен свежий обход).
+fn load_scan_list_bin(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
+    let file = fs::File::open(dir.join(SCAN_LIST_BIN)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic).ok()?;
+    if magic != SCAN_LIST_MAGIC {
+        return None;
+    }
+    let mut saved = [0u8; 8];
+    reader.read_exact(&mut saved).ok()?;
+    let saved_at_ms = i64::from_le_bytes(saved);
+    let mut rc = [0u8; 4];
+    reader.read_exact(&mut rc).ok()?;
+    let roots_count = u32::from_le_bytes(rc) as usize;
+    if roots_count > 4096 {
+        return None;
+    }
+    let mut stored_roots = Vec::with_capacity(roots_count);
+    for _ in 0..roots_count {
+        reader.read_exact(&mut rc).ok()?;
+        let len = u32::from_le_bytes(rc) as usize;
+        if len == 0 || len > 1 << 20 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).ok()?;
+        stored_roots.push(String::from_utf8(buf).ok()?);
+    }
+    if !same_roots(&stored_roots, roots) || now_ms() - saved_at_ms > max_age_ms {
+        return None;
+    }
+    let mut count_bytes = [0u8; 8];
+    reader.read_exact(&mut count_bytes).ok()?;
+    let files_count = u64::from_le_bytes(count_bytes);
+    let mut checksum_bytes = [0u8; 8];
+    reader.read_exact(&mut checksum_bytes).ok()?;
+    let expected_checksum = u64::from_le_bytes(checksum_bytes);
+
+    let mut decoder = ZlibDecoder::new(reader);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut files = Vec::with_capacity(files_count.min(1_000_000) as usize);
+    for _ in 0..files_count {
+        let mut lb = [0u8; 4];
+        decoder.read_exact(&mut lb).ok()?;
+        hash = fnv1a_update(hash, &lb);
+        let len = u32::from_le_bytes(lb) as usize;
+        if len == 0 || len > 1 << 20 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        decoder.read_exact(&mut buf).ok()?;
+        hash = fnv1a_update(hash, &buf);
+        files.push(PathBuf::from(String::from_utf8(buf).ok()?));
+    }
+    if hash != expected_checksum {
+        return None;
+    }
+    Some(files)
+}
+
+/// Старый текстовый список — чтение существующих индексов до миграции.
+fn load_scan_list_legacy(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
     let bytes = fs::read(dir.join(SCAN_LIST_META)).ok()?;
     let meta: ScanListMeta = serde_json::from_slice(&bytes).ok()?;
     if !same_roots(&meta.roots, roots) || now_ms() - meta.saved_at_ms > max_age_ms {
         return None;
     }
-    // Построчно: файл списка на миллионах файлов — гигабайты, и читать его
-    // целиком в строку (плюс строить Vec) означало бы пик памяти в 2–3× размера.
     let file = fs::File::open(dir.join(SCAN_LIST_FILE)).ok()?;
     let files: Vec<PathBuf> = std::io::BufRead::lines(BufReader::new(file))
         .map_while(|line| line.ok())
@@ -480,8 +715,19 @@ pub fn load_scan_list(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<V
     Some(files)
 }
 
-/// Удаляет список после полностью завершённого скана.
+/// Читает список файлов незавершённого скана: новый сжатый GDSCAN02, иначе
+/// старый текстовый. Только для тех же корней и не старше `max_age_ms`.
+pub fn load_scan_list(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
+    if dir.join(SCAN_LIST_BIN).exists() {
+        load_scan_list_bin(dir, roots, max_age_ms)
+    } else {
+        load_scan_list_legacy(dir, roots, max_age_ms)
+    }
+}
+
+/// Удаляет список после полностью завершённого скана (все форматы).
 pub fn clear_scan_list(dir: &Path) {
+    let _ = fs::remove_file(dir.join(SCAN_LIST_BIN));
     let _ = fs::remove_file(dir.join(SCAN_LIST_FILE));
     let _ = fs::remove_file(dir.join(SCAN_LIST_META));
 }

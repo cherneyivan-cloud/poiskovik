@@ -810,3 +810,144 @@ fn index_snapshot_roundtrip_and_invalidation() {
     assert!(load_index(&dir).is_none());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compressed_scan_list_roundtrip_is_smaller_and_detects_corruption() {
+    let dir = temp_dir("scan_list_bin");
+    let _ = fs::remove_dir_all(&dir);
+    let roots = vec!["N:\\ПРОЕКТЫ".to_string()];
+    let prefix = "N:\\ПРОЕКТЫ\\Очень длинный каталог для проверки сжатия\\";
+    let files: Vec<PathBuf> = (0..5000)
+        .map(|i| PathBuf::from(format!("{prefix}документ_{i:05}.pdf")))
+        .collect();
+    let raw_len: usize = files.iter().map(|p| p.to_string_lossy().len() + 1).sum();
+    save_scan_list(&dir, &roots, &files).unwrap();
+    assert!(dir.join(SCAN_LIST_BIN).exists());
+    assert!(!dir.join(SCAN_LIST_FILE).exists());
+    assert!(!dir.join(SCAN_LIST_META).exists());
+    let bytes = fs::read(dir.join(SCAN_LIST_BIN)).unwrap();
+    assert_eq!(&bytes[..8], &SCAN_LIST_MAGIC);
+    assert!(
+        bytes.len() < raw_len / 4,
+        "сжатый список {} должен быть намного меньше текста {}",
+        bytes.len(),
+        raw_len
+    );
+    let loaded = load_scan_list(&dir, &roots, 60_000).expect("список");
+    assert_eq!(loaded, files);
+    assert!(load_scan_list(&dir, &["N:\\Другой".to_string()], 60_000).is_none());
+
+    // Контрольная сумма/повреждение: список отбрасывается без паники.
+    let mut broken = bytes.clone();
+    let last = broken.len() - 4;
+    broken[last] ^= 0xff;
+    fs::write(dir.join(SCAN_LIST_BIN), &broken).unwrap();
+    assert!(load_scan_list(&dir, &roots, 60_000).is_none());
+    fs::write(dir.join(SCAN_LIST_BIN), &bytes[..bytes.len() / 2]).unwrap();
+    assert!(load_scan_list(&dir, &roots, 60_000).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_text_scan_list_is_read_and_migrated() {
+    let dir = temp_dir("scan_list_legacy");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let roots = vec!["C:\\работа".to_string()];
+    let files = vec![
+        PathBuf::from("C:\\работа\\a.txt"),
+        PathBuf::from("C:\\работа\\b.pdf"),
+    ];
+    let meta = serde_json::json!({
+        "roots": roots,
+        "saved_at_ms": now_ms(),
+        "files": files.len(),
+    });
+    fs::write(dir.join(SCAN_LIST_META), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(
+        dir.join(SCAN_LIST_FILE),
+        files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    assert_eq!(load_scan_list(&dir, &roots, 60_000).expect("legacy"), files);
+    save_scan_list(&dir, &roots, &files).unwrap();
+    assert!(dir.join(SCAN_LIST_BIN).exists());
+    assert!(!dir.join(SCAN_LIST_FILE).exists());
+    assert_eq!(load_scan_list(&dir, &roots, 60_000).expect("new"), files);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compressed_docs_meta_roundtrip_keeps_old_gddmeta1_readable() {
+    let dir = temp_dir("docs_meta_compressed");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let old = DocMeta {
+        path: format!("N:\\документы\\{}", "очень длинный путь\\".repeat(12)),
+        file_name: "файл.pdf".into(),
+        title: "заголовок".into(),
+        category: "file".into(),
+        size: 123,
+        mtime_ms: 456,
+        hash: 789,
+    };
+    // Старый формат GDDMETA1 должен читаться.
+    {
+        let file = File::create(dir.join(DOCS_META_FILE)).unwrap();
+        let mut writer = BufWriter::new(file);
+        use std::io::Write as _;
+        writer.write_all(b"GDDMETA1").unwrap();
+        writer.write_all(&1u64.to_le_bytes()).unwrap();
+        bincode::serialize_into(&mut writer, &old).unwrap();
+        writer.flush().unwrap();
+    }
+    let loaded = load_docs_meta(&dir);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[&old.path].mtime_ms, 456);
+
+    let mut map = DocInfoMap::new();
+    for i in 0..2000 {
+        let path = format!("N:\\{}file_{i:05}.txt", "повторяющийся каталог\\".repeat(4));
+        map.insert(
+            path,
+            DocInfo {
+                file_name: format!("file_{i:05}.txt"),
+                title: "заголовок".into(),
+                category: "file".into(),
+                size: i as u64,
+                mtime_ms: i as i64,
+                hash: i as u64,
+            },
+        );
+    }
+    let mut old_estimate = 0usize;
+    for (path, info) in &map {
+        old_estimate +=
+            path.len() + info.file_name.len() + info.title.len() + info.category.len() + 48;
+    }
+    save_docs_meta(&dir, &map).unwrap();
+    let bytes = fs::read(dir.join(DOCS_META_FILE)).unwrap();
+    assert_eq!(&bytes[..8], &DOCS_META_MAGIC);
+    assert!(
+        bytes.len() < old_estimate / 3,
+        "сжатый docs_meta {} должен быть заметно меньше оценки {}",
+        bytes.len(),
+        old_estimate
+    );
+    let loaded = load_docs_meta(&dir);
+    assert_eq!(loaded.len(), map.len());
+    assert_eq!(loaded.values().next().unwrap().title, "заголовок");
+    assert_eq!(
+        count_meta_by_prefix(&dir, &["N:\\".to_string()]),
+        vec![map.len()]
+    );
+    // Повреждённый/обрезанный файл не должен паниковать.
+    fs::write(dir.join(DOCS_META_FILE), &bytes[..bytes.len() / 3]).unwrap();
+    let _ = load_docs_meta(&dir);
+    let _ = count_meta_by_prefix(&dir, &["N:\\".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+}
