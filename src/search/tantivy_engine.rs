@@ -235,6 +235,238 @@ fn build_tantivy_document(
     td
 }
 
+/// Состояние дедупликации V3: hash контента -> канонический путь (полный
+/// документ с content; остальные пути группы — metadata-only копии).
+#[derive(Default, Debug, Clone)]
+pub struct DedupState {
+    canonical: HashMap<u64, String>,
+}
+
+impl DedupState {
+    /// Канонический путь — лексикографически минимальный путь группы.
+    pub fn from_meta(meta: &crate::storage::DocInfoMap) -> Self {
+        let mut canonical: HashMap<u64, String> = HashMap::new();
+        for (path, info) in meta {
+            if info.hash == 0 {
+                continue;
+            }
+            canonical
+                .entry(info.hash)
+                .and_modify(|cur| {
+                    if path < cur {
+                        *cur = path.clone();
+                    }
+                })
+                .or_insert_with(|| path.clone());
+        }
+        Self { canonical }
+    }
+
+    pub fn canonical(&self, hash: u64) -> Option<&str> {
+        self.canonical.get(&hash).map(String::as_str)
+    }
+
+    pub fn consider(&mut self, hash: u64, path: &str) {
+        if hash == 0 {
+            return;
+        }
+        self.canonical
+            .entry(hash)
+            .and_modify(|cur| {
+                if path < cur.as_str() {
+                    *cur = path.to_string();
+                }
+            })
+            .or_insert_with(|| path.to_string());
+    }
+
+    pub fn set_canonical(&mut self, hash: u64, path: String) {
+        self.canonical.insert(hash, path);
+    }
+
+    pub fn remove_canonical(&mut self, hash: u64, path: &str) -> bool {
+        if self.canonical.get(&hash).is_some_and(|p| p == path) {
+            self.canonical.remove(&hash);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Документ-копия без содержимого (metadata-only) по данным docs_meta.
+pub fn metadata_only_document(path: &str, info: &crate::storage::DocInfo) -> Document {
+    Document {
+        id: 0,
+        path: path.to_string(),
+        file_name: info.file_name.clone(),
+        category: category_from_xml(&info.category),
+        size: info.size,
+        mtime_ms: info.mtime_ms,
+        title: if info.title.is_empty() {
+            None
+        } else {
+            Some(info.title.clone())
+        },
+        content: String::new(),
+        email: None,
+    }
+}
+
+/// Достаёт сохранённый content документа по пути из дискового индекса
+/// (нужен для переназначения канонического документа при удалении/изменении,
+/// без перечитывания неизменённых исходных файлов на диске).
+pub fn fetch_stored_content(dir: &Path, path: &str) -> Option<String> {
+    let src = index_path(dir);
+    let index = Index::open_in_dir(&src).ok()?;
+    register_tokenizer(&index);
+    let fields = Fields::from_schema(&index.schema())?;
+    let reader = index.reader().ok()?;
+    let searcher = reader.searcher();
+    let term = Term::from_field_text(fields.path_lc, &path.to_lowercase());
+    let query = TermQuery::new(term, IndexRecordOption::Basic);
+    let top = searcher.search(&query, &TopDocs::with_limit(1)).ok()?;
+    let (_, addr) = top.first()?;
+    let doc: TantivyDocument = searcher.doc(*addr).ok()?;
+    Some(
+        doc.get_first(fields.content)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+fn fetch_stored_content_from_searcher(
+    searcher: &tantivy::Searcher,
+    fields: &Fields,
+    path: &str,
+) -> Option<String> {
+    let term = Term::from_field_text(fields.path_lc, &path.to_lowercase());
+    let query = TermQuery::new(term, IndexRecordOption::Basic);
+    let top = searcher.search(&query, &TopDocs::with_limit(1)).ok()?;
+    let (_, addr) = top.first()?;
+    let doc: TantivyDocument = searcher.doc(*addr).ok()?;
+    Some(
+        doc.get_first(fields.content)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+/// Решает, какие документы записать в Tantivy с учётом дедупликации V3.
+///
+/// `meta` содержит прежнее состояние (до вставки нового `doc.path`); вызывающий
+/// после вызова вставляет новую запись `DocInfo` в `meta`. Возвращаются:
+/// сам документ (полный для канонического, metadata-only для копии), при
+/// смене канонического из-за нового меньшего пути — metadata-only старого
+/// канона, при изменении канона — promoted-документ с прежним content из
+/// старого индекса для нового канонического пути.
+pub fn dedup_prepare_document(
+    doc: Document,
+    hash: u64,
+    meta: &crate::storage::DocInfoMap,
+    dedup: &mut DedupState,
+    index_dir: &Path,
+) -> Vec<(Document, u64)> {
+    let path = doc.path.clone();
+    let old_hash = meta.get(&path).map(|i| i.hash).unwrap_or(0);
+    let mut out: Vec<(Document, u64)> = Vec::new();
+
+    if old_hash != 0 && old_hash != hash && dedup.remove_canonical(old_hash, &path) {
+        let replacement = meta
+            .iter()
+            .filter(|(p, i)| p.as_str() != path.as_str() && i.hash == old_hash)
+            .map(|(p, _)| p.clone())
+            .min();
+        if let Some(repl) = replacement
+            && let Some(old_content) = fetch_stored_content(index_dir, &path)
+            && let Some(info) = meta.get(&repl)
+        {
+            let mut restored = metadata_only_document(&repl, info);
+            restored.content = old_content;
+            dedup.set_canonical(old_hash, repl);
+            out.push((restored, old_hash));
+        }
+    }
+
+    if hash == 0 {
+        out.push((doc, 0));
+        return out;
+    }
+    match dedup.canonical(hash).map(str::to_owned) {
+        None => {
+            dedup.set_canonical(hash, path);
+            out.push((doc, hash));
+        }
+        Some(can) if can == path => {
+            out.push((doc, hash));
+        }
+        Some(can) if path < can => {
+            // Новый путь лексикографически меньше — он становится каноническим,
+            // старый канон переиндексируем как metadata-only копию.
+            dedup.set_canonical(hash, path);
+            out.push((doc, hash));
+            if let Some(info) = meta.get(&can) {
+                out.push((metadata_only_document(&can, info), hash));
+            }
+        }
+        Some(_) => {
+            // Копия: контент хранится только в каноническом документе.
+            let info = crate::storage::DocInfo {
+                file_name: doc.file_name.clone(),
+                title: doc.title.clone().unwrap_or_default(),
+                category: doc.category.as_xml_str().to_string(),
+                size: doc.size,
+                mtime_ms: doc.mtime_ms,
+                hash,
+            };
+            out.push((metadata_only_document(&path, &info), hash));
+        }
+    }
+    out
+}
+
+/// Обрабатывает удаляемые пути в состоянии дедупликации: если удалён
+/// канонический документ, назначает новый канон из оставшихся путей группы
+/// и возвращает promoted-документ с прежним content из индекса.
+pub fn dedup_promote_removed(
+    removed_keys: &[String],
+    meta: &crate::storage::DocInfoMap,
+    dedup: &mut DedupState,
+    index_dir: &Path,
+) -> Vec<(Document, u64)> {
+    use std::collections::HashSet;
+    let removed: HashSet<&str> = removed_keys.iter().map(String::as_str).collect();
+    let mut extra = Vec::new();
+    for key in removed_keys {
+        let Some(info) = meta.get(key) else {
+            continue;
+        };
+        let hash = info.hash;
+        if hash == 0 || !dedup.remove_canonical(hash, key) {
+            continue;
+        }
+        let replacement = meta
+            .iter()
+            .filter(|(p, i)| {
+                i.hash == hash && p.as_str() != key.as_str() && !removed.contains(p.as_str())
+            })
+            .map(|(p, _)| p.clone())
+            .min();
+        if let Some(repl) = replacement
+            && let Some(content) = fetch_stored_content(index_dir, key)
+            && let Some(repl_info) = meta.get(&repl)
+        {
+            let mut restored = metadata_only_document(&repl, repl_info);
+            restored.content = content;
+            dedup.set_canonical(hash, repl);
+            extra.push((restored, hash));
+        }
+    }
+    extra
+}
+
 impl Fields {
     /// Достаёт поля из схемы открытого индекса (а не из «свежей» схемы).
     fn from_schema(schema: &Schema) -> Option<Self> {
@@ -370,6 +602,7 @@ pub struct TantivyEngine {
     reader: IndexReader,
     fields: Fields,
     dir: PathBuf,
+    dups: std::sync::OnceLock<crate::storage::DupsMap>,
 }
 
 impl TantivyEngine {
@@ -409,7 +642,14 @@ impl TantivyEngine {
             reader,
             fields,
             dir: dir.to_path_buf(),
+            dups: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Сайдкар групп дубликатов V3 (лениво, один раз на открытый индекс).
+    fn dups(&self) -> &crate::storage::DupsMap {
+        self.dups
+            .get_or_init(|| crate::storage::load_dups(&self.dir))
     }
 
     pub fn len(&self) -> usize {
@@ -482,6 +722,7 @@ impl TantivyEngine {
         // Достаём документы и сниппеты параллельно: чтение и декомпрессия
         // сохранённого содержимого — самая дорогая часть выдачи на больших текстах.
         let fields = self.fields;
+        let dups = self.dups();
         let raw: Vec<(SearchHit, u64)> = top
             .into_par_iter()
             .map(|(score, addr)| -> Result<(SearchHit, u64), TantivyError> {
@@ -495,13 +736,25 @@ impl TantivyEngine {
                 let path = get(fields.path);
                 let name = get(fields.name);
                 let title = get(fields.title);
-                let content = get(fields.content);
                 let category = category_from_xml(&get(fields.category));
+                let mut content = get(fields.content);
                 let hash = fields
                     .hash
                     .and_then(|f| doc.get_first(f))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
+                // Metadata-only копия V3: content лежит в каноническом документе
+                // группы; достаём его для корректного сниппета.
+                if content.is_empty()
+                    && hash != 0
+                    && let Some(group) = dups.get(&hash)
+                    && group.len() >= 2
+                    && let Some(canonical) = group.first()
+                    && let Some(canon_content) =
+                        fetch_stored_content_from_searcher(&searcher, &fields, canonical)
+                {
+                    content = canon_content;
+                }
                 let size = doc
                     .get_first(fields.size)
                     .and_then(|v| v.as_u64())
@@ -579,6 +832,7 @@ impl TantivyEngine {
     ) -> Vec<SearchHit> {
         const MAX_LINKS: usize = 10;
         let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
+        let mut hit_hashes: Vec<u64> = Vec::with_capacity(limit);
         let mut by_hash: HashMap<u64, usize> = HashMap::new();
         let mut by_version: HashMap<String, usize> = HashMap::new();
         let mut by_thread: HashMap<String, usize> = HashMap::new();
@@ -654,6 +908,29 @@ impl TantivyEngine {
                 by_hash.insert(hash, idx);
             }
             hits.push(hit);
+            hit_hashes.push(hash);
+        }
+        // V3: сайдкар групп дубликатов заполняет copies/duplicate_paths и для
+        // metadata-only копий (в Tantivy контент хранится только в каноне).
+        let dups = self.dups();
+        if opts.dedupe_copies && !dups.is_empty() {
+            for (hit, hash) in hits.iter_mut().zip(hit_hashes.iter()) {
+                if *hash == 0 {
+                    continue;
+                }
+                if let Some(paths) = dups.get(hash) {
+                    hit.copies = hit.copies.max(paths.len());
+                    let mut dup_paths = Vec::new();
+                    for p in paths {
+                        if p != &hit.path && !dup_paths.contains(p) && dup_paths.len() < MAX_LINKS {
+                            dup_paths.push(p.clone());
+                        }
+                    }
+                    if !dup_paths.is_empty() {
+                        hit.duplicate_paths = dup_paths;
+                    }
+                }
+            }
         }
         hits
     }
@@ -1359,6 +1636,26 @@ pub fn rebuild_v2_index(
     next: &Path,
     meta: &mut crate::storage::DocInfoMap,
 ) -> Result<V2RebuildReport, String> {
+    rebuild_index(current, next, meta, false)
+}
+
+/// Этап V3: кандидат с дедупликацией контента — полный `content` хранится
+/// только у канонического документа группы hash, остальные пути группы
+/// индексируются как metadata-only копии; `docs_dups.bin` строится из meta.
+pub fn rebuild_v3_index(
+    current: &Path,
+    next: &Path,
+    meta: &mut crate::storage::DocInfoMap,
+) -> Result<V2RebuildReport, String> {
+    rebuild_index(current, next, meta, true)
+}
+
+fn rebuild_index(
+    current: &Path,
+    next: &Path,
+    meta: &mut crate::storage::DocInfoMap,
+    dedup: bool,
+) -> Result<V2RebuildReport, String> {
     use std::time::{Duration, Instant};
     const COMMIT_DOCS: usize = 20_000;
     const COMMIT_SECS: u64 = 15;
@@ -1381,10 +1678,11 @@ pub fn rebuild_v2_index(
     let source_generation = crate::storage::generation(current).unwrap_or(0);
 
     let dst_path = index_path(next);
+    let cp_version = if dedup { 2u32 } else { 1u32 };
     let mut resumed_from = 0u64;
     let mut resume_ok = false;
     if let Some(cp) = read_v2_checkpoint(next)
-        && cp.version == 1
+        && cp.version == cp_version
         && cp.source_generation == source_generation
         && cp.source_docs == source_docs
         && cp.processed <= source_docs
@@ -1418,7 +1716,7 @@ pub fn rebuild_v2_index(
         .writer_with_num_threads(threads, 256 * 1024 * 1024)
         .map_err(|e| format!("writer кандидата: {e}"))?;
     let cp0 = V2Checkpoint {
-        version: 1,
+        version: cp_version,
         source_generation,
         source_docs,
         processed: resumed_from,
@@ -1436,6 +1734,29 @@ pub fn rebuild_v2_index(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
+    };
+    // Канонический путь для V3: минимум по всем документам docstore.
+    let mut dedup_state = if !dedup {
+        DedupState::default()
+    } else if meta.len() as u64 == source_docs {
+        DedupState::from_meta(meta)
+    } else {
+        let mut prepass = DedupState::default();
+        for (seg_idx, seg) in src_searcher.segment_readers().iter().enumerate() {
+            let store = seg
+                .get_store_reader(4)
+                .map_err(|e| format!("prepass docstore сегмента {seg_idx}: {e}"))?;
+            for doc_res in store.iter::<TantivyDocument>(seg.alive_bitset()) {
+                let doc = doc_res.map_err(|e| format!("prepass docstore: {e}"))?;
+                let path = get_str(&doc, src_fields.path);
+                let hash = doc
+                    .get_first(src_fields.hash.unwrap_or(src_fields.size))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                prepass.consider(hash, &path);
+            }
+        }
+        prepass
     };
     for (seg_idx, seg) in src_searcher.segment_readers().iter().enumerate() {
         let store = seg
@@ -1486,6 +1807,18 @@ pub fn rebuild_v2_index(
                 continue;
             }
             writer.delete_term(Term::from_field_text(new_fields.key, &doc_key(&path)));
+            let content = if dedup && hash != 0 {
+                match dedup_state.canonical(hash).map(str::to_owned) {
+                    None => {
+                        dedup_state.set_canonical(hash, path.clone());
+                        content
+                    }
+                    Some(canon) if canon == path => content,
+                    Some(_) => String::new(),
+                }
+            } else {
+                content
+            };
             let td = build_tantivy_document(
                 &new_fields,
                 &path,
@@ -1511,13 +1844,17 @@ pub fn rebuild_v2_index(
                 since_commit = 0;
                 last_commit = Instant::now();
                 let cp = V2Checkpoint {
-                    version: 1,
+                    version: cp_version,
                     source_generation,
                     source_docs,
                     processed,
                 };
                 write_v2_checkpoint(next, &cp)?;
-                eprintln!("v2: пересобрано {processed}/{source_docs} документов");
+                if dedup {
+                    eprintln!("v3: дедуп-пересборка {processed}/{source_docs} документов");
+                } else {
+                    eprintln!("v2: пересобрано {processed}/{source_docs} документов");
+                }
             }
         }
     }
@@ -1529,7 +1866,7 @@ pub fn rebuild_v2_index(
         batches += 1;
     }
     let cp_end = V2Checkpoint {
-        version: 1,
+        version: cp_version,
         source_generation,
         source_docs,
         processed: source_docs.max(processed),
@@ -1537,6 +1874,11 @@ pub fn rebuild_v2_index(
     write_v2_checkpoint(next, &cp_end)?;
 
     meta.retain(|path, _| seen.contains(path));
+    let meta_for_dups = meta;
+    if dedup {
+        crate::storage::save_dups(next, meta_for_dups)
+            .map_err(|e| format!("сайдкар дубликатов кандидата: {e}"))?;
+    }
 
     let mut ids = index
         .searchable_segment_ids()
@@ -2263,6 +2605,124 @@ mod tests {
             TantivyEngine::open(&new_root).expect("кандидат").len(),
             2,
             "повторная сборка не должна дублировать документы"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v3_rebuild_dedups_content_keeps_copies_and_sidecar() {
+        let base = std::env::temp_dir().join(format!(
+            "poiskovik_v3_rebuild_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_root = base.join("current");
+        let new_root = base.join("next");
+        let old_path = old_root.join("tantivy");
+        std::fs::create_dir_all(&old_path).unwrap();
+
+        let (schema, fields) = build_schema();
+        let old_index = Index::create_in_dir(&old_path, schema).unwrap();
+        register_tokenizer(&old_index);
+        let p1 = "C:\\docs\\v3_a.txt".to_string();
+        let p2 = "C:\\docs\\v3_b.txt".to_string();
+        let dup_hash = 0x1234_5678u64;
+        {
+            let mut writer: tantivy::IndexWriter = old_index
+                .writer_with_num_threads(1, 32 * 1024 * 1024)
+                .unwrap();
+            for (path, name) in [(&p1, "v3_a.txt"), (&p2, "v3_b.txt")] {
+                let td = build_tantivy_document(
+                    &fields,
+                    path,
+                    name,
+                    "",
+                    "v3dupmigratephrase общий текст".into(),
+                    "file",
+                    dup_hash,
+                    64,
+                    77,
+                );
+                writer.add_document(td).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        drop(old_index);
+
+        let mut meta = crate::storage::DocInfoMap::new();
+        for (path, name) in [(&p1, "v3_a.txt"), (&p2, "v3_b.txt")] {
+            meta.insert(
+                path.clone(),
+                crate::storage::DocInfo {
+                    file_name: name.to_string(),
+                    title: String::new(),
+                    category: "file".into(),
+                    size: 64,
+                    mtime_ms: 77,
+                    hash: dup_hash,
+                },
+            );
+        }
+        let rep = rebuild_v3_index(&old_root, &new_root, &mut meta).expect("пересборка v3");
+        assert_eq!(rep.documents, 2);
+
+        let dups = crate::storage::load_dups(&new_root);
+        let paths = dups.get(&dup_hash).expect("группа дубликатов");
+        assert_eq!(paths, &vec![p1.clone(), p2.clone()]);
+
+        // В кандидате два документа, но полный content только у канона.
+        let cand_index = Index::open_in_dir(index_path(&new_root)).unwrap();
+        register_tokenizer(&cand_index);
+        let cand_fields = Fields::from_schema(&cand_index.schema()).unwrap();
+        let reader = cand_index.reader().unwrap();
+        let searcher = reader.searcher();
+        let mut docs_total = 0usize;
+        let mut nonempty = 0usize;
+        for seg in searcher.segment_readers() {
+            let store = seg.get_store_reader(4).unwrap();
+            for doc in store.iter::<TantivyDocument>(seg.alive_bitset()) {
+                let doc = doc.unwrap();
+                docs_total += 1;
+                let content = doc
+                    .get_first(cand_fields.content)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !content.is_empty() {
+                    nonempty += 1;
+                }
+            }
+        }
+        assert_eq!(docs_total, 2);
+        assert_eq!(nonempty, 1, "контент дубликата хранится один раз");
+        drop(reader);
+
+        let engine = TantivyEngine::open(&new_root).expect("кандидат v3");
+        let hits = engine.search(
+            "v3dupmigratephrase",
+            &SearchOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 1, "две копии схлопнуты: {hits:?}");
+        assert_eq!(hits[0].path, p1);
+        assert_eq!(hits[0].copies, 2);
+        assert!(hits[0].duplicate_paths.contains(&p2));
+        assert!(hits[0].snippet.contains("v3dupmigratephrase"));
+        // Поиск по имени metadata-only копии находит её и даёт сниппет из канона.
+        let copy_hits = engine.search("v3_b", &SearchOptions::default());
+        assert!(
+            copy_hits.iter().any(|h| h.path == p2),
+            "копия ищется по имени: {copy_hits:?}"
+        );
+        let copy = copy_hits.iter().find(|h| h.path == p2).unwrap();
+        assert!(
+            !copy.snippet.is_empty(),
+            "сниппет копии берётся из канонического документа"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

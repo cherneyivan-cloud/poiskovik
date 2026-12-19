@@ -609,6 +609,72 @@ pub(super) fn run_rollback_v2(
     Ok(())
 }
 
+/// Этап V3: сборка кандидата с дедупликацией контента.
+pub(super) fn run_prepare_v3(
+    dir: &std::path::Path,
+    next_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match storage::build_v3_candidate(dir, std::path::Path::new(next_dir)) {
+        Ok(rep) => {
+            println!(
+                "Кандидат v3 готов: {} документов (исходно {}); {} -> {} сегментов; батчей {}; {:.2} МиБ -> {:.2} МиБ",
+                rep.documents,
+                rep.source_documents,
+                rep.segments_before,
+                rep.segments_after,
+                rep.batches,
+                rep.bytes_before as f64 / (1024.0 * 1024.0),
+                rep.bytes_after as f64 / (1024.0 * 1024.0)
+            );
+            let dups = storage::load_dups(std::path::Path::new(next_dir));
+            if !dups.is_empty() {
+                let grouped: usize = dups.values().map(Vec::len).sum();
+                println!("Групп дубликатов: {}, путей-копий: {}", dups.len(), grouped);
+            }
+            if rep.resumed_from > 0 {
+                println!("Продолжено с чекпоинта: {} документов", rep.resumed_from);
+            }
+            println!("Кандидат: {}", next_dir);
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn run_promote_v3(
+    dir: &std::path::Path,
+    next_dir: &str,
+    backup_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    storage::promote_v2_candidate(
+        dir,
+        std::path::Path::new(next_dir),
+        std::path::Path::new(backup_dir),
+    )?;
+    println!(
+        "Индекс переключён на v3; бэкап старого индекса: {}",
+        backup_dir
+    );
+    Ok(())
+}
+
+pub(super) fn run_rollback_v3(
+    dir: &std::path::Path,
+    backup_dir: &str,
+    failed_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    storage::rollback_v2_candidate(
+        dir,
+        std::path::Path::new(backup_dir),
+        std::path::Path::new(failed_dir),
+    )?;
+    println!(
+        "Выполнен откат на {}; откатываемый индекс сохранён в {}",
+        backup_dir, failed_dir
+    );
+    Ok(())
+}
+
 pub(super) fn run_autostart(
     action: &str,
     dir: &std::path::Path,

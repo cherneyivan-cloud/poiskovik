@@ -201,6 +201,7 @@ fn apply_impl(
         }
     }
     let mut writer = StreamWriter::open_or_create(dir).map_err(|e| format!("Tantivy: {e}"))?;
+    let mut dedup = tantivy_engine::DedupState::from_meta(&meta);
     let budget = ContentBudget::new(indexer::default_content_budget());
     let limiter = HeavyLimiter::new_default();
 
@@ -253,6 +254,7 @@ fn apply_impl(
     files_to_process.dedup();
     files_to_process.retain(|p| !is_preserved(&p.to_string_lossy()));
 
+    let mut removed_meta_keys: Vec<String> = Vec::new();
     for target in &paths_to_remove {
         let keys: Vec<String> = meta
             .keys()
@@ -260,9 +262,8 @@ fn apply_impl(
             .cloned()
             .collect();
         for k in keys {
-            if meta.remove(&k).is_some() {
-                deleted_meta.push(k.clone());
-                delete_keys.push(k);
+            if !removed_meta_keys.contains(&k) {
+                removed_meta_keys.push(k);
             }
         }
         let old_containers: Vec<String> = containers
@@ -273,6 +274,17 @@ fn apply_impl(
         for k in old_containers {
             containers.remove(&k);
             containers_changed = true;
+        }
+    }
+    if !removed_meta_keys.is_empty() {
+        let promoted =
+            tantivy_engine::dedup_promote_removed(&removed_meta_keys, &meta, &mut dedup, dir);
+        batch.extend(promoted);
+        for k in removed_meta_keys {
+            if meta.remove(&k).is_some() {
+                deleted_meta.push(k.clone());
+                delete_keys.push(k);
+            }
         }
     }
 
@@ -314,10 +326,23 @@ fn apply_impl(
                         .collect();
                     let new_paths: HashSet<String> =
                         docs.iter().map(|d| norm_path(&d.path)).collect();
-                    for k in old_inner {
-                        if !new_paths.contains(&norm_path(&k)) && meta.remove(&k).is_some() {
-                            deleted_meta.push(k.clone());
-                            delete_keys.push(k);
+                    let inner_removed: Vec<String> = old_inner
+                        .into_iter()
+                        .filter(|k| !new_paths.contains(&norm_path(k)))
+                        .collect();
+                    if !inner_removed.is_empty() {
+                        let promoted = tantivy_engine::dedup_promote_removed(
+                            &inner_removed,
+                            &meta,
+                            &mut dedup,
+                            dir,
+                        );
+                        batch.extend(promoted);
+                        for k in inner_removed {
+                            if meta.remove(&k).is_some() {
+                                deleted_meta.push(k.clone());
+                                delete_keys.push(k);
+                            }
                         }
                     }
                     containers.insert(ckey.clone(), info);
@@ -330,9 +355,13 @@ fn apply_impl(
                     next_id += 1;
                     let hash = tantivy_engine::document_hash(&doc);
                     let meta_entry = DocMeta::from_document(&doc, hash);
-                    meta.insert(doc.path.clone(), DocInfo::from_document(&doc, hash));
+                    let new_info = DocInfo::from_document(&doc, hash);
+                    let path_key = doc.path.clone();
+                    let prepared =
+                        tantivy_engine::dedup_prepare_document(doc, hash, &meta, &mut dedup, dir);
+                    meta.insert(path_key, new_info);
                     pending_meta.push(meta_entry);
-                    batch.push((doc, hash));
+                    batch.extend(prepared);
                     parsed_docs += 1;
                 }
                 if parsed_docs > 0 {
@@ -384,6 +413,7 @@ fn apply_impl(
         storage::save_containers(dir, &containers).map_err(|e| e.to_string())?;
     }
     if touched {
+        storage::save_dups(dir, &meta).map_err(|e| format!("docs_dups: {e}"))?;
         let _ = storage::update_index_summary(dir, meta.len(), dir_size(&dir.join("tantivy")));
     }
     *cached = Some(CachedState {
@@ -603,6 +633,67 @@ mod tests {
         assert_eq!(sum.removed, 0);
         assert!(storage::load_docs_meta(&index_dir).contains_key(&child_s));
         let _ = std::fs::remove_dir_all(&parent);
+        let _ = std::fs::remove_dir_all(&index_dir);
+    }
+
+    #[test]
+    fn v3_incremental_duplicate_update_and_delete_promotes_canonical() {
+        let root = temp_dir("v3root");
+        let index_dir = temp_dir("v3index");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "v3olddupmakr общий контент").unwrap();
+        std::fs::write(&b, "v3olddupmakr общий контент").unwrap();
+
+        let out = apply_changes(&index_dir, &roots, &[a.clone(), b.clone()], None).unwrap();
+        assert!(matches!(out, ApplyOutcome::Applied(_)));
+        let dups = storage::load_dups(&index_dir);
+        assert_eq!(dups.len(), 1, "группа дубликатов в сайдкаре");
+        let engine = tantivy_engine::TantivyEngine::open(&index_dir).expect("индекс");
+        let hits = engine.search("v3olddupmakr", &crate::search::SearchOptions::default());
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].copies >= 2, "обе копии сгруппированы: {hits:?}");
+        drop(engine);
+
+        // Меняем канонический a.txt: b.txt должен стать новым каноном
+        // старой группы с прежним content из индекса (без перечитывания b.txt).
+        std::fs::write(&a, "v3newdupmakr новый контент").unwrap();
+        let out = apply_changes(&index_dir, &roots, std::slice::from_ref(&a), None).unwrap();
+        assert!(matches!(out, ApplyOutcome::Applied(_)));
+        let engine = tantivy_engine::TantivyEngine::open(&index_dir).expect("индекс");
+        let old_hits = engine.search("v3olddupmakr", &crate::search::SearchOptions::default());
+        assert!(
+            old_hits.iter().any(|h| h.path.ends_with("b.txt")),
+            "старый контент остался у b.txt: {old_hits:?}"
+        );
+        assert!(
+            !old_hits.iter().any(|h| h.path.ends_with("a.txt")),
+            "a.txt больше не содержит старый контент"
+        );
+        let new_hits = engine.search("v3newdupmakr", &crate::search::SearchOptions::default());
+        assert!(new_hits.iter().any(|h| h.path.ends_with("a.txt")));
+        assert!(!new_hits.iter().any(|h| h.path.ends_with("b.txt")));
+        drop(engine);
+
+        // Удаляем b.txt (канон старой группы): старый контент исчезает.
+        std::fs::remove_file(&b).unwrap();
+        let out = apply_changes(&index_dir, &roots, std::slice::from_ref(&b), None).unwrap();
+        assert!(matches!(out, ApplyOutcome::Applied(_)));
+        let engine = tantivy_engine::TantivyEngine::open(&index_dir).expect("индекс");
+        assert!(
+            engine
+                .search("v3olddupmakr", &crate::search::SearchOptions::default())
+                .is_empty()
+        );
+        assert!(
+            engine
+                .search("v3newdupmakr", &crate::search::SearchOptions::default())
+                .iter()
+                .any(|h| h.path.ends_with("a.txt"))
+        );
+        assert!(storage::load_dups(&index_dir).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&index_dir);
     }
 }

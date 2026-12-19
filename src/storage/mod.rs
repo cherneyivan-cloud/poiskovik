@@ -581,7 +581,18 @@ fn ensure_distinct_paths(a: &Path, b: &Path, what: &str) -> Result<(), String> {
 /// Tantivy docstore + `docs_meta` (исходные файлы не читаются). Текущий индекс
 /// не изменяется; писатель должен быть остановлен (проверяется `IndexLock`).
 pub fn build_v2_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, String> {
-    ensure_distinct_paths(current, next, "кандидат v2")?;
+    build_candidate_mode(current, next, false)
+}
+
+/// Этап V3: кандидат с дедупликацией контента (канон + metadata-only копии,
+/// сайдкар `docs_dups.bin`) из старого docstore + `docs_meta`.
+pub fn build_v3_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, String> {
+    build_candidate_mode(current, next, true)
+}
+
+fn build_candidate_mode(current: &Path, next: &Path, dedup: bool) -> Result<V2BuildReport, String> {
+    let stage = if dedup { "v3" } else { "v2" };
+    ensure_distinct_paths(current, next, "кандидат v2/v3")?;
     if !current.join("tantivy").join("meta.json").exists() {
         return Err("текущий Tantivy-индекс не найден".to_string());
     }
@@ -593,7 +604,11 @@ pub fn build_v2_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, 
         .ok_or("каталог кандидата занят другим процессом")?;
     let bytes_before = dir_total_bytes(current);
     let mut meta = load_docs_meta(current);
-    let rebuild = crate::search::tantivy_engine::rebuild_v2_index(current, next, &mut meta)?;
+    let rebuild = if dedup {
+        crate::search::tantivy_engine::rebuild_v3_index(current, next, &mut meta)?
+    } else {
+        crate::search::tantivy_engine::rebuild_v2_index(current, next, &mut meta)?
+    };
 
     // Метаданные кандидата: актуальная карта (после prune по docstore),
     // сжатый формат GDDMETA2 и служебные настройки/контейнеры.
@@ -619,14 +634,23 @@ pub fn build_v2_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, 
     let _ = fs::remove_file(next.join("poiskovik-v2.checkpoint"));
     let _ = fs::remove_file(next.join(LOCK_FILE));
     if crate::search::tantivy_engine::TantivyEngine::open(next).is_none() {
-        return Err("кандидат v2 не открывается после сборки".to_string());
+        return Err(format!("кандидат {stage} не открывается после сборки"));
     }
     let meta_after = load_docs_meta(next).len();
     if meta_after != rebuild.documents {
         return Err(format!(
-            "кандидат v2: docs_meta {meta_after}, документов в Tantivy {}",
+            "кандидат {stage}: docs_meta {meta_after}, документов в Tantivy {}",
             rebuild.documents
         ));
+    }
+    let dups = crate::storage::load_dups(next);
+    if dedup && !dups.is_empty() {
+        let grouped: usize = dups.values().map(Vec::len).sum();
+        if grouped > meta_after {
+            return Err(format!(
+                "кандидат v3: групп дубликатов {grouped} больше документов {meta_after}"
+            ));
+        }
     }
     let bytes_after = dir_total_bytes(next);
     Ok(V2BuildReport {

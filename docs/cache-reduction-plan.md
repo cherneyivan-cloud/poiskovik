@@ -274,3 +274,28 @@ p95; размер в целевом диапазоне; откат на `index.b
   GUI/watcher и выполнить `prepare-v2` (кандидат в отдельном каталоге),
   проверить поиск/metrics на кандидате, затем `promote-v2` (старый индекс —
   в бэкапе) и при необходимости `rollback-v2`.
+
+### Этап 3 (V3) — реализован и проверен (0.2.49)
+
+- Перед реализацией V3 проверен этап 2: полный набор 328 тестов, clippy
+  `-D warnings`, `v2_rebuild_from_v1_docstore_preserves_phrase_and_category`
+  (включая повтор с чекпоинтом) и `v2_cli_rebuild_preserves_contract_and_supports_promote_rollback`
+  (prepare/promote/rollback v2) прошли.
+- Дедупликация контента: для `hash != 0` полный `content` индексируется только
+  в каноническом документе группы (лексикографически минимальный путь), другие
+  пути той же группы — metadata-only копии с сохранёнными path/name/title/
+  category/size/mtime/hash. Документы с `hash == 0` не дедуплицируются.
+- Сайдкар `docs_dups.bin` (magic `GDDUPS01`, zlib) хранит `hash -> пути группы`;
+  `group_hits` берёт из него `copies`/`duplicate_paths`; metadata-only копия при
+  запросе по имени/пути получает сниппет из канонического документа (через
+  `path_lc`, без чтения исходных файлов).
+- Инкрементальный вотчер и полный скан переназначают канон при изменении или
+  удалении канонического документа, возвращая прежний `content` из старого
+  индекса (`fetch_stored_content`) без перечитывания неизменённых файлов.
+- `rebuild_v3_index` + CLI `prepare-v3 --next-dir`, `promote-v3 --next-dir
+  --backup-dir`, `rollback-v3 --backup-dir --failed-dir`: кандидат с дедупом,
+  merge/GC, чекпоинтом и сайдкаром; атомарное переключение и откат.
+- Проверки: `v3_rebuild_dedups_content_keeps_copies_and_sidecar`,
+  `v3_incremental_duplicate_update_and_delete_promotes_canonical`,
+  `v3_streaming_dedup_stores_content_once_and_promotes_on_delete`; всего 331
+  тест, clippy/fmt чисто.

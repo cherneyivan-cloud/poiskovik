@@ -33,6 +33,113 @@ impl DocMeta {
 
 pub(super) const DOCS_META_FILE: &str = "docs_meta.bin";
 pub(super) const DOCS_META_LOG: &str = "docs_meta.log";
+/// Сайдкар групп дубликатов контента (V3): hash -> пути (канонический первый).
+const DUPS_FILE: &str = "docs_dups.bin";
+const DUPS_MAGIC: [u8; 8] = *b"GDDUPS01";
+/// Карта групп дубликатов: hash != 0 -> отсортированные пути (len >= 2).
+pub type DupsMap = std::collections::HashMap<u64, Vec<String>>;
+
+fn build_dups_map(map: &DocInfoMap) -> DupsMap {
+    let mut groups: DupsMap = DupsMap::new();
+    for (path, info) in map {
+        if info.hash != 0 {
+            groups.entry(info.hash).or_default().push(path.clone());
+        }
+    }
+    groups.retain(|_, paths| paths.len() >= 2);
+    for paths in groups.values_mut() {
+        paths.sort();
+    }
+    groups
+}
+
+/// Сохраняет сайдкар дубликатов из полной карты docs_meta (атомарно, zlib).
+pub fn save_dups(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
+    let groups = build_dups_map(map);
+    let tmp = tmp_path(dir, DUPS_FILE);
+    {
+        let file = File::create(&tmp)?;
+        let mut out = BufWriter::new(file);
+        out.write_all(&DUPS_MAGIC)?;
+        let mut encoder = ZlibEncoder::new(out, Compression::default());
+        let mut hashes: Vec<u64> = groups.keys().copied().collect();
+        hashes.sort_unstable();
+        encoder.write_all(&(hashes.len() as u64).to_le_bytes())?;
+        for hash in hashes {
+            let paths = &groups[&hash];
+            encoder.write_all(&hash.to_le_bytes())?;
+            encoder.write_all(&(paths.len() as u32).to_le_bytes())?;
+            for p in paths {
+                let bytes = p.as_bytes();
+                let len = u32::try_from(bytes.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "путь дубликата слишком длинный",
+                    )
+                })?;
+                encoder.write_all(&len.to_le_bytes())?;
+                encoder.write_all(bytes)?;
+            }
+        }
+        let mut out = encoder.finish()?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+    }
+    fs::rename(&tmp, dir.join(DUPS_FILE))?;
+    Ok(())
+}
+
+/// Загружает сайдкар дубликатов; при отсутствии/повреждении — пустая карта
+/// (старый индекс без сайдкара продолжает работать по хешам в выдаче).
+pub fn load_dups(dir: &Path) -> DupsMap {
+    (|| -> Option<DupsMap> {
+        let file = File::open(dir.join(DUPS_FILE)).ok()?;
+        let mut reader = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic).ok()?;
+        if magic != DUPS_MAGIC {
+            return None;
+        }
+        let mut decoder = ZlibDecoder::new(reader);
+        let mut b = [0u8; 8];
+        decoder.read_exact(&mut b).ok()?;
+        let count = u64::from_le_bytes(b);
+        if count > 100_000_000 {
+            return None;
+        }
+        let mut map = DupsMap::new();
+        for _ in 0..count {
+            let mut hb = [0u8; 8];
+            decoder.read_exact(&mut hb).ok()?;
+            let hash = u64::from_le_bytes(hb);
+            let mut lb = [0u8; 4];
+            decoder.read_exact(&mut lb).ok()?;
+            let n = u32::from_le_bytes(lb) as usize;
+            if n == 0 || n > 1_000_000 {
+                return None;
+            }
+            let mut paths = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                decoder.read_exact(&mut lb).ok()?;
+                let len = u32::from_le_bytes(lb) as usize;
+                if len == 0 || len > 1 << 20 {
+                    return None;
+                }
+                let mut buf = vec![0u8; len];
+                decoder.read_exact(&mut buf).ok()?;
+                paths.push(String::from_utf8(buf).ok()?);
+            }
+            map.insert(hash, paths);
+        }
+        Some(map)
+    })()
+    .unwrap_or_default()
+}
+
+/// Перестраивает сайдкар дубликатов по текущей карте docs_meta.
+pub fn rebuild_dups(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
+    save_dups(dir, map)
+}
 /// Заголовок версии `docs_meta.bin`; старые файлы без заголовка читаются как
 /// legacy-формат (первое u64 — сразу количество записей).
 /// Магия нового сжатого формата `docs_meta.bin` (GDDMETA2, zlib).
@@ -413,6 +520,7 @@ pub fn save_docs_meta(dir: &Path, map: &DocInfoMap) -> io::Result<()> {
     fs::rename(&tmp, dir.join(DOCS_META_FILE))?;
     let _ = fs::remove_file(dir.join(DOCS_META_LOG));
     let _ = fs::remove_file(dir.join(DOCS_META_OPS));
+    save_dups(dir, map)?;
     Ok(())
 }
 

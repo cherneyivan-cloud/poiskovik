@@ -186,6 +186,7 @@ pub fn index_folders_streaming_preserving(
     let limiter = indexer::HeavyLimiter::new_default();
     let mut index_bytes = dir_size(&dir.join("tantivy"));
     let mut writer = StreamWriter::open_or_create(dir).map_err(|e| format!("Tantivy: {e}"))?;
+    let mut dedup = tantivy_engine::DedupState::from_meta(&meta);
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -313,8 +314,15 @@ pub fn index_folders_streaming_preserving(
                         doc.id = next_id;
                         next_id += 1;
                         let hash = tantivy_engine::document_hash(&doc);
-                        pending_meta.push(storage::DocMeta::from_document(&doc, hash));
-                        batch.push((doc, hash));
+                        let meta_entry = storage::DocMeta::from_document(&doc, hash);
+                        let new_info = storage::DocInfo::from_document(&doc, hash);
+                        let path_key = doc.path.clone();
+                        let prepared = tantivy_engine::dedup_prepare_document(
+                            doc, hash, &meta, &mut dedup, dir,
+                        );
+                        meta.insert(path_key, new_info);
+                        pending_meta.push(meta_entry);
+                        batch.extend(prepared);
                     }
                     if !batch.is_empty() {
                         writer
@@ -354,6 +362,7 @@ pub fn index_folders_streaming_preserving(
             &mut pending_containers,
             index_bytes,
         )?;
+        let _ = storage::save_dups(dir, &meta);
         return Ok(StreamIndexSummary {
             documents: meta.len(),
             files_found: total + crawl_skipped,
@@ -411,6 +420,15 @@ pub fn index_folders_streaming_preserving(
         }
     }
     if !removed_keys.is_empty() {
+        // V3: если удаляется канонический документ группы дубликатов,
+        // переназначаем канон и возвращаем ему прежний content из индекса.
+        let mut promoted =
+            tantivy_engine::dedup_promote_removed(&removed_keys, &meta, &mut dedup, dir);
+        if !promoted.is_empty() {
+            writer
+                .upsert_owned(&mut promoted)
+                .map_err(|e| format!("Tantivy: {e}"))?;
+        }
         writer
             .delete_keys(&removed_keys)
             .map_err(|e| format!("Tantivy: {e}"))?;

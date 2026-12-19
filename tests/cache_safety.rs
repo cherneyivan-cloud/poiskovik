@@ -573,3 +573,119 @@ fn v2_cli_rebuild_preserves_contract_and_supports_promote_rollback() {
     ));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v3_streaming_dedup_stores_content_once_and_promotes_on_delete() {
+    let base = temp_dir("v3stream");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    let next = base.join("next");
+    let dup1 = corpus.join("dup_a").join("zebracopyone.txt");
+    let dup2 = corpus.join("dup_b").join("zebracopytwo.txt");
+    std::fs::create_dir_all(dup1.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dup2.parent().unwrap()).unwrap();
+    std::fs::write(&dup1, "v3streamphrasemarker общий дубликат").unwrap();
+    std::fs::write(&dup2, "v3streamphrasemarker общий дубликат").unwrap();
+    std::fs::write(corpus.join("uniqueod.txt"), "уникальнv3unique").unwrap();
+
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "индексация v3: {err}\n{out}");
+    assert!(
+        index.join("docs_dups.bin").exists(),
+        "сайдкар дубликатов создан"
+    );
+    let dups = poiskovik::storage::load_dups(&index);
+    assert!(
+        dups.values().any(|g| g.len() == 2
+            && g.iter().any(|p| p.ends_with("zebracopyone.txt"))
+            && g.iter().any(|p| p.ends_with("zebracopytwo.txt"))),
+        "группа дубликатов в сайдкаре: {dups:?}"
+    );
+
+    // В сыром docstore полный content хранится один раз для пары дубликатов.
+    {
+        use tantivy::schema::Value as _;
+        let raw = tantivy::Index::open_in_dir(index.join("tantivy")).unwrap();
+        let reader = raw.reader().unwrap();
+        let searcher = reader.searcher();
+        let content_field = raw.schema().get_field("content").unwrap();
+        let mut total = 0usize;
+        let mut nonempty = 0usize;
+        for seg in searcher.segment_readers() {
+            let store = seg.get_store_reader(2).unwrap();
+            for doc in store.iter::<tantivy::TantivyDocument>(seg.alive_bitset()) {
+                let doc = doc.unwrap();
+                total += 1;
+                if !doc
+                    .get_first(content_field)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    nonempty += 1;
+                }
+            }
+        }
+        assert_eq!(total, 3, "все три документа в индексе");
+        assert_eq!(nonempty, 2, "content хранится только у канонов двух групп");
+    }
+
+    let hits = search_json(&index, "v3streamphrasemarker");
+    let grouped = hits
+        .iter()
+        .find(|h| h["copies"].as_u64().unwrap_or(0) >= 2)
+        .expect("группа дубликатов в выдаче");
+    assert!(
+        hit_paths(std::slice::from_ref(grouped))
+            .iter()
+            .any(|p| p.ends_with("zebracopyone.txt")),
+        "канон в выдаче: {grouped:?}"
+    );
+    assert!(
+        hit_paths(std::slice::from_ref(grouped))
+            .iter()
+            .any(|p| p.ends_with("zebracopytwo.txt")),
+        "копия в duplicate_paths: {grouped:?}"
+    );
+    let copy_hits = search_json(&index, "zebracopytwo");
+    let copy = copy_hits
+        .iter()
+        .find(|h| {
+            h["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("zebracopytwo.txt"))
+        })
+        .expect("поиск по имени metadata-only копии");
+    assert!(
+        !copy["snippet"].as_str().unwrap_or("").is_empty(),
+        "сниппет копии не пустой: {copy:?}"
+    );
+
+    // Кандидат v3 собирается из дедуп-индекса без потери путей/поиска.
+    let index_s = index.to_string_lossy().into_owned();
+    let next_s = next.to_string_lossy().into_owned();
+    let (ok, out, err) = run(&["--index-dir", &index_s, "prepare-v3", "--next-dir", &next_s]);
+    assert!(ok, "prepare-v3: {err}\n{out}");
+    assert!(out.contains("Кандидат v3 готов"), "вывод: {out}");
+    assert!(next.join("docs_dups.bin").exists());
+    assert!(has_path_suffix(
+        &search_json(&next, "v3streamphrasemarker"),
+        "zebracopyone.txt"
+    ));
+
+    // Удаляем канонический dup1: dup2 должен стать каноном старого контента.
+    std::fs::remove_file(&dup1).unwrap();
+    let (ok, out, err) = index_dir(&index, &corpus);
+    assert!(ok, "переиндексация после удаления: {err}\n{out}");
+    let hits = search_json(&index, "v3streamphrasemarker");
+    assert!(
+        has_path_suffix(&hits, "zebracopytwo.txt"),
+        "после удаления канона контент найден у копии: {hits:?}"
+    );
+    assert!(!has_path_suffix(&hits, "zebracopyone.txt"));
+    assert!(
+        poiskovik::storage::load_dups(&index).is_empty(),
+        "у оставшегося одиночного документа нет группы дубликатов"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
