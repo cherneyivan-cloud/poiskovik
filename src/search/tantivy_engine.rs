@@ -36,6 +36,64 @@ const TOKENIZER: &str = "poiskovik";
 const LEGACY_TOKENIZER: &str = "gdesktop";
 const SCHEMA_VERSION: u32 = 2;
 const V2_CHECKPOINT_FILE: &str = "poiskovik-v2.checkpoint";
+
+/// Настройки docstore для кандидатов V4 (A/B LZ4 vs zstd).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocstoreCompression {
+    Lz4,
+    Zstd { level: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocstoreConfig {
+    pub compression: DocstoreCompression,
+    pub block_size: usize,
+    pub dedicated_thread: bool,
+}
+
+impl Default for DocstoreConfig {
+    fn default() -> Self {
+        Self {
+            compression: DocstoreCompression::Lz4,
+            block_size: 16_384,
+            dedicated_thread: true,
+        }
+    }
+}
+
+impl DocstoreConfig {
+    pub fn zstd(level: i32, block_size: usize) -> Self {
+        Self {
+            compression: DocstoreCompression::Zstd { level },
+            block_size,
+            dedicated_thread: true,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self.compression {
+            DocstoreCompression::Lz4 => "lz4".to_string(),
+            DocstoreCompression::Zstd { level } => format!("zstd(level={level})"),
+        }
+    }
+
+    fn to_settings(self) -> tantivy::IndexSettings {
+        let compression = match self.compression {
+            DocstoreCompression::Lz4 => tantivy::store::Compressor::Lz4,
+            DocstoreCompression::Zstd { level } => {
+                tantivy::store::Compressor::Zstd(tantivy::store::ZstdCompressor {
+                    compression_level: Some(level),
+                })
+            }
+        };
+        tantivy::IndexSettings {
+            docstore_compression: compression,
+            docstore_blocksize: self.block_size,
+            docstore_compress_dedicated_thread: self.dedicated_thread,
+            ..Default::default()
+        }
+    }
+}
 const MANIFEST_FILE: &str = "tantivy_manifest.bin";
 const MANIFEST_JSON: &str = "tantivy_manifest.json";
 const HASHES_FILE: &str = "tantivy_hashes.bin";
@@ -1636,7 +1694,7 @@ pub fn rebuild_v2_index(
     next: &Path,
     meta: &mut crate::storage::DocInfoMap,
 ) -> Result<V2RebuildReport, String> {
-    rebuild_index(current, next, meta, false)
+    rebuild_index(current, next, meta, false, DocstoreConfig::default())
 }
 
 /// Этап V3: кандидат с дедупликацией контента — полный `content` хранится
@@ -1647,7 +1705,17 @@ pub fn rebuild_v3_index(
     next: &Path,
     meta: &mut crate::storage::DocInfoMap,
 ) -> Result<V2RebuildReport, String> {
-    rebuild_index(current, next, meta, true)
+    rebuild_index(current, next, meta, true, DocstoreConfig::default())
+}
+
+/// Этап V4: кандидат V3 (дедуп) с настраиваемым сжатием docstore (zstd/LZ4).
+pub fn rebuild_v4_index(
+    current: &Path,
+    next: &Path,
+    meta: &mut crate::storage::DocInfoMap,
+    docstore: DocstoreConfig,
+) -> Result<V2RebuildReport, String> {
+    rebuild_index(current, next, meta, true, docstore)
 }
 
 fn rebuild_index(
@@ -1655,6 +1723,7 @@ fn rebuild_index(
     next: &Path,
     meta: &mut crate::storage::DocInfoMap,
     dedup: bool,
+    docstore: DocstoreConfig,
 ) -> Result<V2RebuildReport, String> {
     use std::time::{Duration, Instant};
     const COMMIT_DOCS: usize = 20_000;
@@ -1678,7 +1747,15 @@ fn rebuild_index(
     let source_generation = crate::storage::generation(current).unwrap_or(0);
 
     let dst_path = index_path(next);
-    let cp_version = if dedup { 2u32 } else { 1u32 };
+    let expected_settings = docstore.to_settings();
+    let custom_compression = docstore.compression != DocstoreCompression::Lz4;
+    let cp_version = if custom_compression {
+        4u32
+    } else if dedup {
+        2u32
+    } else {
+        1u32
+    };
     let mut resumed_from = 0u64;
     let mut resume_ok = false;
     if let Some(cp) = read_v2_checkpoint(next)
@@ -1692,7 +1769,10 @@ fn rebuild_index(
         resume_ok = true;
     }
 
-    let index = if resume_ok && let Ok(index) = Index::open_in_dir(&dst_path) {
+    let index = if resume_ok
+        && let Ok(index) = Index::open_in_dir(&dst_path)
+        && *index.settings() == expected_settings
+    {
         index
     } else {
         let _ = std::fs::remove_dir_all(&dst_path);
@@ -1701,7 +1781,10 @@ fn rebuild_index(
             return Err(format!("создание каталога кандидата: {e}"));
         }
         let (schema, _) = build_schema();
-        Index::create_in_dir(&dst_path, schema)
+        Index::builder()
+            .schema(schema)
+            .settings(expected_settings)
+            .create_in_dir(&dst_path)
             .map_err(|e| format!("создание Tantivy-кандидата: {e}"))?
     };
     register_tokenizer(&index);
@@ -1851,7 +1934,10 @@ fn rebuild_index(
                 };
                 write_v2_checkpoint(next, &cp)?;
                 if dedup {
-                    eprintln!("v3: дедуп-пересборка {processed}/{source_docs} документов");
+                    eprintln!(
+                        "v3/v4 ({}): пересборка {processed}/{source_docs} документов",
+                        docstore.label()
+                    );
                 } else {
                     eprintln!("v2: пересобрано {processed}/{source_docs} документов");
                 }

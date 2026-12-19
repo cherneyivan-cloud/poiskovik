@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "poiskovik"
-version = "0.2.49"
+version = "0.2.50"
 dependencies = [
  "acadrust",
  "arc-swap",
@@ -4701,6 +4701,7 @@ dependencies = [
  "time",
  "uuid",
  "winapi",
+ "zstd",
 ]
 
 [[package]]

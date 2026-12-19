@@ -158,7 +158,20 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|&b| b == 0)
 }
 
+/// Жёсткий предохранитель для сверхбольших текстовых файлов: `.txt`/plain-text
+/// больше 2 ГиБ не читается целиком (иначе fs::read+decode съедают гигабайты
+/// RAM и скан зависает). Метаданные/имя файла при этом индексируются.
+pub const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Помещается ли текстовый файл в лимит 2 ГиБ.
+pub(crate) fn text_within_limit(size: u64) -> bool {
+    size <= MAX_TEXT_FILE_BYTES
+}
+
 fn read_text(path: &Path, size: u64) -> Extracted {
+    if !text_within_limit(size) {
+        return empty();
+    }
     match read_text_bytes(path, size) {
         Some(s) => Extracted {
             content: s,

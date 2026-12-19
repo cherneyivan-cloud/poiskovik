@@ -837,6 +837,13 @@ fn truncated_docx_does_not_panic() {
 }
 
 #[test]
+fn oversized_txt_limit_is_two_gib() {
+    assert!(text_within_limit(0));
+    assert!(text_within_limit(MAX_TEXT_FILE_BYTES));
+    assert!(!text_within_limit(MAX_TEXT_FILE_BYTES + 1));
+}
+
+#[test]
 fn truncated_pdf_does_not_panic() {
     let dir = std::env::temp_dir().join("poiskovik_pdf_trunc");
     fs::create_dir_all(&dir).unwrap();

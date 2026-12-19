@@ -581,18 +581,52 @@ fn ensure_distinct_paths(a: &Path, b: &Path, what: &str) -> Result<(), String> {
 /// Tantivy docstore + `docs_meta` (исходные файлы не читаются). Текущий индекс
 /// не изменяется; писатель должен быть остановлен (проверяется `IndexLock`).
 pub fn build_v2_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, String> {
-    build_candidate_mode(current, next, false)
+    build_candidate_ex(
+        current,
+        next,
+        "v2",
+        false,
+        crate::search::tantivy_engine::DocstoreConfig::default(),
+    )
 }
 
 /// Этап V3: кандидат с дедупликацией контента (канон + metadata-only копии,
 /// сайдкар `docs_dups.bin`) из старого docstore + `docs_meta`.
 pub fn build_v3_candidate(current: &Path, next: &Path) -> Result<V2BuildReport, String> {
-    build_candidate_mode(current, next, true)
+    build_candidate_ex(
+        current,
+        next,
+        "v3",
+        true,
+        crate::search::tantivy_engine::DocstoreConfig::default(),
+    )
 }
 
-fn build_candidate_mode(current: &Path, next: &Path, dedup: bool) -> Result<V2BuildReport, String> {
-    let stage = if dedup { "v3" } else { "v2" };
-    ensure_distinct_paths(current, next, "кандидат v2/v3")?;
+/// Этап V4: кандидат V3 (дедуп) с zstd-сжатием docstore (A/B против LZ4).
+pub fn build_v4_candidate(
+    current: &Path,
+    next: &Path,
+    zstd_level: i32,
+    block_size: usize,
+) -> Result<V2BuildReport, String> {
+    if !(1..=19).contains(&zstd_level) {
+        return Err("zstd level должен быть в диапазоне 1..19".to_string());
+    }
+    if !(4096..=1_048_576).contains(&block_size) {
+        return Err("docstore block_size должен быть в диапазоне 4096..1048576".to_string());
+    }
+    let cfg = crate::search::tantivy_engine::DocstoreConfig::zstd(zstd_level, block_size);
+    build_candidate_ex(current, next, "v4", true, cfg)
+}
+
+fn build_candidate_ex(
+    current: &Path,
+    next: &Path,
+    stage: &str,
+    dedup: bool,
+    docstore: crate::search::tantivy_engine::DocstoreConfig,
+) -> Result<V2BuildReport, String> {
+    ensure_distinct_paths(current, next, "кандидат v2/v3/v4")?;
     if !current.join("tantivy").join("meta.json").exists() {
         return Err("текущий Tantivy-индекс не найден".to_string());
     }
@@ -604,7 +638,9 @@ fn build_candidate_mode(current: &Path, next: &Path, dedup: bool) -> Result<V2Bu
         .ok_or("каталог кандидата занят другим процессом")?;
     let bytes_before = dir_total_bytes(current);
     let mut meta = load_docs_meta(current);
-    let rebuild = if dedup {
+    let rebuild = if stage == "v4" {
+        crate::search::tantivy_engine::rebuild_v4_index(current, next, &mut meta, docstore)?
+    } else if dedup {
         crate::search::tantivy_engine::rebuild_v3_index(current, next, &mut meta)?
     } else {
         crate::search::tantivy_engine::rebuild_v2_index(current, next, &mut meta)?
@@ -648,7 +684,7 @@ fn build_candidate_mode(current: &Path, next: &Path, dedup: bool) -> Result<V2Bu
         let grouped: usize = dups.values().map(Vec::len).sum();
         if grouped > meta_after {
             return Err(format!(
-                "кандидат v3: групп дубликатов {grouped} больше документов {meta_after}"
+                "кандидат {stage}: групп дубликатов {grouped} больше документов {meta_after}"
             ));
         }
     }

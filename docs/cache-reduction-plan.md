@@ -299,3 +299,25 @@ p95; размер в целевом диапазоне; откат на `index.b
   `v3_incremental_duplicate_update_and_delete_promotes_canonical`,
   `v3_streaming_dedup_stores_content_once_and_promotes_on_delete`; всего 331
   тест, clippy/fmt чисто.
+
+### Этап 4 (V4/V5) — V4-кандидат реализован, zstd не включён по умолчанию (0.2.50)
+
+- Правило для сверхбольших текстов: `parsers::MAX_TEXT_FILE_BYTES = 2 ГиБ`;
+  plain-text/txt больше 2 ГиБ пропускается по содержимому (имя/метаданные
+  индексируются, `fs::read` не вызывается) — устраняет зависание на 7,2-ГБ
+  `.txt` в `Облако точек вариант 2`.
+- Реализован V4-кандидат: `DocstoreConfig`/`DocstoreCompression` (`Lz4` /
+  `Zstd { level }`), `rebuild_v4_index` и `storage::build_v4_candidate` с
+  `IndexBuilder::settings(docstore_compression/block_size)`, CLI `prepare-v4
+  --zstd-level <1..19> --block-size <4096..1048576>`, `promote-v4`,
+  `rollback-v4`; провен merge/GC/чекпоинты/сайдкар V3.
+- A/B-тест `v4_zstd_candidate_keeps_contract_and_ab_compresses_docstore`
+  (одинаковый merged/dedup-кандидат LZ4 vs zstd1/32K): hit-set и сниппеты
+  идентичны, `.store` 38 952 → 16 670 байт (~2,3× меньше), но p95 в
+  debug-замере по одному классу запросов вырос более чем на 5% (остальные не
+  хуже). По воротам плана zstd **не включён по умолчанию — оставлен LZ4**;
+  V4-кандидат готов для контролируемого A/B на репрезентативном индексе.
+- V5 (внешний content-addressed store) не внедрялся: до отдельного прототипа
+  и подтверждения латентности/кэша; текущий контракт поиска не менялся.
+- Проверки: `oversized_txt_limit_is_two_gib`, A/B-тест V4; всего 333 теста,
+  clippy/fmt чисто.

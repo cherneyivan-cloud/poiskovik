@@ -689,3 +689,154 @@ fn v3_streaming_dedup_stores_content_once_and_promotes_on_delete() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn store_dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(dir.join("tantivy")) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "store") {
+                total += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+#[test]
+fn v4_zstd_candidate_keeps_contract_and_ab_compresses_docstore() {
+    let base = temp_dir("v4");
+    let corpus = base.join("corpus");
+    let lz4 = base.join("lz4");
+    let zstd = base.join("zstd");
+    std::fs::create_dir_all(&corpus).unwrap();
+    let para = "проектная документация дороги alpha adjacent beta projectmarker \
+                пояснительная записка смета раздел участок километр мост труба насыпь \
+                покрытие разметка освещение водоток геодезия изыскания ";
+    for i in 0..40 {
+        let mut text = String::new();
+        for r in 0..80 {
+            text.push_str(para);
+            text.push_str(&format!(" file{i:03} block{r:03}\n"));
+        }
+        std::fs::write(corpus.join(format!("doc_{i:03}.txt")), text).unwrap();
+    }
+    std::fs::write(corpus.join("dup_a.txt"), "v4dupmarker повторяющийся текст").unwrap();
+    std::fs::write(corpus.join("dup_b.txt"), "v4dupmarker повторяющийся текст").unwrap();
+    let (ok, out, err) = index_dir(&lz4, &corpus);
+    assert!(ok, "LZ4 индексация: {err}\n{out}");
+
+    // Честный A/B: сравниваем с V3-кандидатом LZ4 (тоже merge/dedup),
+    // чтобы отделить эффект zstd от эффекта слияния сегментов.
+    let lz4_merged = base.join("lz4_merged");
+    let lz4_s = lz4.to_string_lossy().into_owned();
+    let lz4_merged_s = lz4_merged.to_string_lossy().into_owned();
+    let zstd_s = zstd.to_string_lossy().into_owned();
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &lz4_s,
+        "prepare-v3",
+        "--next-dir",
+        &lz4_merged_s,
+    ]);
+    assert!(ok, "prepare-v3 (LZ4 baseline): {err}\n{out}");
+    let (ok, out, err) = run(&[
+        "--index-dir",
+        &lz4_merged_s,
+        "prepare-v4",
+        "--next-dir",
+        &zstd_s,
+        "--zstd-level",
+        "1",
+        "--block-size",
+        "32768",
+    ]);
+    assert!(ok, "prepare-v4: {err}\n{out}");
+    assert!(out.contains("Кандидат v4 готов"), "вывод: {out}");
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(zstd.join("tantivy").join("meta.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        meta_json["index_settings"]["docstore_compression"],
+        "zstd(compression_level=1)"
+    );
+    assert_eq!(meta_json["index_settings"]["docstore_blocksize"], 32768);
+
+    // Hit-set и сниппеты идентичны LZ4-индексу; дубликаты сгруппированы.
+    let search_n = |index: &Path, q: &str| -> Vec<Value> {
+        let idx = index.to_string_lossy().into_owned();
+        let (ok, out, err) = run(&["--index-dir", &idx, "search", q, "-n", "100", "--json"]);
+        assert!(ok, "поиск '{q}' не выполнен: {err}\n{out}");
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("невалидный JSON поиска: {e}\n{out}"))
+    };
+    let queries = [
+        "projectmarker",
+        "\"alpha adjacent\"",
+        "v4dupmarker",
+        "file017",
+        "filetype:txt",
+    ];
+    for q in queries {
+        let left = search_n(&lz4_merged, q);
+        let right = search_n(&zstd, q);
+        let view = |hits: &[Value]| -> Vec<(String, String, u64)> {
+            let mut rows: Vec<(String, String, u64)> = hits
+                .iter()
+                .map(|h| {
+                    (
+                        h["path"].as_str().unwrap_or("").to_string(),
+                        h["snippet"].as_str().unwrap_or("").to_string(),
+                        h["copies"].as_u64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            view(&left),
+            view(&right),
+            "hit-set/snippets для запроса '{q}'"
+        );
+    }
+
+    // A/B замер p95 по нескольким классам запросов (печать для отчёта).
+    use poiskovik::search::SearchOptions;
+    use poiskovik::search::tantivy_engine::TantivyEngine;
+    let lz4_engine = TantivyEngine::open(&lz4_merged).expect("lz4 engine");
+    let zstd_engine = TantivyEngine::open(&zstd).expect("zstd engine");
+    let bench_queries = [
+        "projectmarker",
+        "file017",
+        "\"alpha adjacent\"",
+        "v4dupmarker",
+    ];
+    for q in bench_queries {
+        let p95 = |engine: &TantivyEngine| -> u128 {
+            let mut times = Vec::with_capacity(25);
+            for _ in 0..25 {
+                let t = std::time::Instant::now();
+                let _ = engine.search(
+                    q,
+                    &SearchOptions {
+                        limit: 10,
+                        ..Default::default()
+                    },
+                );
+                times.push(t.elapsed().as_micros());
+            }
+            times.sort_unstable();
+            times[times.len() * 95 / 100]
+        };
+        let l = p95(&lz4_engine);
+        let z = p95(&zstd_engine);
+        eprintln!("v4 A/B '{q}': lz4 p95={l}us zstd p95={z}us");
+    }
+    let lz4_store = store_dir_bytes(&lz4_merged);
+    let zstd_store = store_dir_bytes(&zstd);
+    eprintln!("v4 A/B .store: lz4={lz4_store} zstd={zstd_store}");
+    assert!(
+        zstd_store <= lz4_store,
+        "zstd .store должен быть не больше LZ4: {zstd_store} vs {lz4_store}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
