@@ -279,10 +279,11 @@ impl ParserWorker {
                 } else {
                     Some(String::from_utf8_lossy(&title_buf).into_owned())
                 };
-                if tx
-                    .send(Ok((String::from_utf8_lossy(&buf).into_owned(), title)))
-                    .is_err()
-                {
+                // Воркер пишет байты String (валидный UTF-8): переносим буфер
+                // без второй полной копии текста на больших PDF/DWG.
+                let content = String::from_utf8(buf)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                if tx.send(Ok((content, title))).is_err() {
                     break;
                 }
             }
