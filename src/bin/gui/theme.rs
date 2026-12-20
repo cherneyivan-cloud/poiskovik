@@ -29,77 +29,45 @@ pub(super) fn draw_app_icon(painter: &egui::Painter, rect: egui::Rect) {
     let p = |x: f32, y: f32| -> Pos2 { origin + egui::vec2(x * s, y * s) };
     let px = |v: f32| v * s;
 
-    // Сдержанная тёмно-синяя скруглённая плашка с мягким стальным контуром.
-    let rounding = egui::Rounding::same(s * 0.22);
-    painter.rect_filled(rect, rounding, Color32::from_rgb(32, 56, 90));
-    painter.rect_stroke(
-        rect.shrink(px(0.015)),
-        egui::Rounding::same(s * 0.205),
-        Stroke::new(px(0.05).max(1.3), Color32::from_rgb(203, 213, 225)),
-    );
+    // Новая иконка: синяя скруглённая плитка, белый документ и лупа.
+    let blue = Color32::from_rgb(23, 104, 196);
+    let white = Color32::from_rgb(248, 251, 255);
+    let fold_bg = Color32::from_rgb(206, 228, 252);
+    let line = Color32::from_rgb(164, 201, 236);
+    painter.rect_filled(rect, egui::Rounding::same(s * 0.22), blue);
 
-    // Мягкий белый лист документа со сгибом.
+    // Белый лист документа с загнутым верхним правым углом.
     let sheet = vec![
-        p(0.23, 0.17),
-        p(0.45, 0.17),
-        p(0.61, 0.33),
-        p(0.61, 0.83),
-        p(0.23, 0.83),
+        p(0.25, 0.21),
+        p(0.47, 0.21),
+        p(0.64, 0.38),
+        p(0.64, 0.73),
+        p(0.25, 0.73),
     ];
+    painter.add(Shape::convex_polygon(sheet, white, Stroke::NONE));
     painter.add(Shape::convex_polygon(
-        sheet,
-        Color32::from_rgb(248, 250, 252),
-        Stroke::new(px(0.032).max(0.7), Color32::from_rgb(203, 213, 225)),
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![p(0.45, 0.17), p(0.61, 0.33), p(0.45, 0.33)],
-        Color32::from_rgb(226, 232, 240),
-        Stroke::new(px(0.028).max(0.6), Color32::from_rgb(203, 213, 225)),
+        vec![p(0.47, 0.21), p(0.64, 0.38), p(0.47, 0.38)],
+        fold_bg,
+        Stroke::NONE,
     ));
 
-    // Спокойные серо-стальные строки на листе.
-    let line_stroke = Stroke::new(px(0.055).max(1.1), Color32::from_rgb(182, 196, 214));
-    for (y, x1) in [(0.39, 0.43), (0.50, 0.40), (0.61, 0.43)] {
-        painter.line_segment([p(0.29, y), p(x1, y)], line_stroke);
-    }
+    // Голубые строки текста документа.
+    let line_stroke = Stroke::new(px(0.032).max(1.1), line);
+    painter.line_segment([p(0.32, 0.45), p(0.56, 0.45)], line_stroke);
+    painter.line_segment([p(0.32, 0.53), p(0.50, 0.53)], line_stroke);
 
-    // Ручка лупы: тёмно-синяя со стальным оттенком, без неона.
-    let center = p(0.61, 0.55);
-    let radius = px(0.20);
+    // Лупа: синяя линза поверх листа, белое кольцо и белая ручка.
+    let center = p(0.64, 0.62);
+    let radius = px(0.155);
+    let ring_w = px(0.082).max(1.8);
     let dir = std::f32::consts::FRAC_1_SQRT_2;
-    let start = center + egui::vec2(radius * dir * 0.72, radius * dir * 0.72);
-    let end = center + egui::vec2(px(0.295), px(0.295));
-    let outline = Color32::from_rgb(30, 41, 59);
-    let steel_navy = Color32::from_rgb(71, 93, 124);
-    let outline_w = px(0.15).max(2.8);
-    let handle_w = px(0.095).max(1.8);
-    painter.line_segment([start, end], Stroke::new(outline_w, outline));
-    painter.circle_filled(start, outline_w * 0.5, outline);
-    painter.circle_filled(end, outline_w * 0.5, outline);
-    painter.line_segment([start, end], Stroke::new(handle_w, steel_navy));
-    painter.circle_filled(start, handle_w * 0.5, steel_navy);
-    painter.circle_filled(end, handle_w * 0.5, steel_navy);
-
-    // Классическая сине-стальная линза и серебристый ободок.
-    painter.circle_filled(
-        center,
-        radius,
-        Color32::from_rgba_unmultiplied(74, 127, 183, 120),
-    );
-    painter.circle_stroke(
-        center,
-        radius,
-        Stroke::new(px(0.105).max(2.0), Color32::from_rgb(148, 163, 184)),
-    );
-    let mut arc = Vec::with_capacity(17);
-    for i in 0..=16 {
-        let angle = 3.49 + (i as f32 / 16.0) * 1.10; // ~200°..263°
-        arc.push(center + egui::vec2(angle.cos() * radius, angle.sin() * radius));
-    }
-    painter.add(Shape::line(
-        arc,
-        Stroke::new(px(0.038).max(0.7), Color32::from_rgb(226, 232, 240)),
-    ));
+    let start = center + egui::vec2(radius * dir * 0.78, radius * dir * 0.78);
+    let end = p(0.82, 0.82);
+    painter.circle_filled(center, radius, blue);
+    painter.circle_stroke(center, radius, Stroke::new(ring_w, white));
+    painter.line_segment([start, end], Stroke::new(px(0.092).max(2.0), white));
+    painter.circle_filled(start, px(0.046).max(1.0), white);
+    painter.circle_filled(end, px(0.046).max(1.0), white);
 }
 
 /// Подбирает системный шрифт с кириллицей (Windows/иначе — по возможности).
@@ -121,21 +89,31 @@ pub(super) fn c_title() -> egui::Color32 {
     title_color_for(is_dark())
 }
 
-pub(super) const C_BG: egui::Color32 = egui::Color32::from_rgb(248, 250, 252);
+pub(super) const C_BG: egui::Color32 = egui::Color32::from_rgb(248, 249, 251);
 pub(super) const C_WINDOW: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
-pub(super) const C_BORDER: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
-pub(super) const C_TEXT: egui::Color32 = egui::Color32::from_rgb(30, 41, 59);
-pub(super) const C_MUTED: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
-/// Спокойный сине-стальной акцент (активная вкладка, ссылки).
-pub(super) const C_ACCENT: egui::Color32 = egui::Color32::from_rgb(30, 64, 175);
-/// Активная вкладка «Все»: нежно-голубая плашка #EFF6FF.
-pub(super) const C_CHIP_ACTIVE_BG: egui::Color32 = egui::Color32::from_rgb(239, 246, 255);
-/// Мягкая подсветка выбранной карточки (не спорит с активной вкладкой).
-pub(super) const C_SELECTED: egui::Color32 = egui::Color32::from_rgb(241, 245, 249);
+pub(super) const C_BORDER: egui::Color32 = egui::Color32::from_rgb(226, 232, 239);
+pub(super) const C_TEXT: egui::Color32 = egui::Color32::from_rgb(32, 41, 54);
+pub(super) const C_MUTED: egui::Color32 = egui::Color32::from_rgb(107, 119, 135);
+/// Спокойный синий акцент нового макета (#176BC1).
+pub(super) const C_ACCENT: egui::Color32 = egui::Color32::from_rgb(23, 107, 193);
+/// Текст активной вкладки/фильтра (#075EAE).
+pub(super) const C_ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(7, 94, 174);
+/// Активная вкладка «Все»: бело-голубой фон #E3EFFC.
+pub(super) const C_CHIP_ACTIVE_BG: egui::Color32 = egui::Color32::from_rgb(227, 239, 252);
+/// Мягкая подсветка выбранной карточки.
+pub(super) const C_SELECTED: egui::Color32 = egui::Color32::from_rgb(241, 247, 254);
+/// Мягкий hover-фон кнопок и фильтров (#E8EEF5).
+pub(super) const C_HOVER: egui::Color32 = egui::Color32::from_rgb(232, 238, 245);
+/// Фон строки заголовка окна (#F2F5F9).
+pub(super) const C_TITLEBAR: egui::Color32 = egui::Color32::from_rgb(242, 245, 249);
+pub(super) const C_TITLEBAR_BORDER: egui::Color32 = egui::Color32::from_rgb(228, 233, 239);
+pub(super) const C_SEARCH_BORDER: egui::Color32 = egui::Color32::from_rgb(185, 201, 220);
+pub(super) const C_EMPTY_BG: egui::Color32 = egui::Color32::from_rgb(238, 245, 253);
+pub(super) const C_EMPTY_ICON: egui::Color32 = egui::Color32::from_rgb(82, 137, 189);
 /// Мягкая песочно-жёлтая подсветка совпадений #FEF08A.
 pub(super) const C_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(254, 240, 138);
 /// Приглушённый зелёный индикатор сети.
-pub(super) const C_ONLINE: egui::Color32 = egui::Color32::from_rgb(74, 124, 94);
+pub(super) const C_ONLINE: egui::Color32 = egui::Color32::from_rgb(53, 141, 91);
 /// Естественные приглушённые цвета бейджей типов файлов.
 pub(super) const C_PDF: egui::Color32 = egui::Color32::from_rgb(180, 83, 75);
 pub(super) const C_XLS: egui::Color32 = egui::Color32::from_rgb(79, 138, 107);
@@ -213,7 +191,49 @@ pub(super) fn c_hover() -> egui::Color32 {
     if is_dark() {
         egui::Color32::from_rgb(51, 65, 85)
     } else {
-        egui::Color32::from_rgb(241, 245, 249)
+        C_HOVER
+    }
+}
+pub(super) fn c_accent_text() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(147, 197, 253)
+    } else {
+        C_ACCENT_TEXT
+    }
+}
+pub(super) fn c_titlebar() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(20, 30, 47)
+    } else {
+        C_TITLEBAR
+    }
+}
+pub(super) fn c_titlebar_border() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(51, 65, 85)
+    } else {
+        C_TITLEBAR_BORDER
+    }
+}
+pub(super) fn c_search_border() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(71, 85, 105)
+    } else {
+        C_SEARCH_BORDER
+    }
+}
+pub(super) fn c_empty_bg() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(30, 58, 95)
+    } else {
+        C_EMPTY_BG
+    }
+}
+pub(super) fn c_empty_icon() -> egui::Color32 {
+    if is_dark() {
+        egui::Color32::from_rgb(147, 197, 253)
+    } else {
+        C_EMPTY_ICON
     }
 }
 pub(super) fn c_highlight() -> egui::Color32 {
@@ -224,13 +244,6 @@ pub(super) fn c_green() -> egui::Color32 {
 }
 pub(super) fn c_online() -> egui::Color32 {
     C_ONLINE
-}
-pub(super) fn c_chip_active_border() -> egui::Color32 {
-    if is_dark() {
-        egui::Color32::from_rgb(59, 130, 246)
-    } else {
-        egui::Color32::from_rgb(191, 219, 254)
-    }
 }
 pub(super) fn c_neutral_text() -> egui::Color32 {
     if is_dark() {
@@ -271,17 +284,25 @@ pub(super) fn install_theme(ctx: &egui::Context, dark: bool) {
         w.bg_fill = c_window();
         w.weak_bg_fill = c_window();
         w.fg_stroke = egui::Stroke::new(1.0_f32, c_text());
-        w.rounding = egui::Rounding::same(10.0);
+        w.rounding = egui::Rounding::same(6.0);
     }
     v.widgets.hovered.weak_bg_fill = c_hover();
+    v.widgets.hovered.bg_fill = c_hover();
     v.widgets.active.weak_bg_fill = if dark {
         egui::Color32::from_rgb(71, 85, 105)
     } else {
-        egui::Color32::from_rgb(226, 232, 240)
+        egui::Color32::from_rgb(214, 228, 244)
     };
     v.selection.bg_fill = c_chip_active_bg();
-    v.window_rounding = egui::Rounding::same(16.0);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, c_accent());
+    v.window_rounding = egui::Rounding::same(12.0);
+    v.menu_rounding = egui::Rounding::same(8.0);
     ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 7.0);
+        s.spacing.interact_size.y = 30.0;
+    });
 }
 
 pub(super) fn install_fonts(ctx: &egui::Context) {

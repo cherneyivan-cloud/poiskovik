@@ -5,79 +5,221 @@ use eframe::egui;
 use super::theme::*;
 
 /// Рисует иконку лупы (в системном шрифте нет эмодзи-глифа).
-pub(super) fn draw_magnifier(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-    let color = egui::Color32::from_rgb(148, 163, 184);
-    let center = rect.center() + egui::vec2(-1.5, -1.5);
-    ui.painter()
-        .circle_stroke(center, 6.0, egui::Stroke::new(1.7_f32, color));
-    ui.painter().line_segment(
-        [center + egui::vec2(4.4, 4.4), center + egui::vec2(8.5, 8.5)],
-        egui::Stroke::new(1.9_f32, color),
+pub(super) fn draw_magnifier_at(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: egui::Color32,
+    stroke: f32,
+) {
+    let c = center + egui::vec2(-radius * 0.12, -radius * 0.12);
+    painter.circle_stroke(c, radius * 0.66, egui::Stroke::new(stroke, color));
+    let dir = 0.72_f32;
+    painter.line_segment(
+        [
+            c + egui::vec2(radius * 0.66 * dir, radius * 0.66 * dir),
+            c + egui::vec2(radius * 1.02, radius * 1.02),
+        ],
+        egui::Stroke::new(stroke * 1.15, color),
     );
 }
 
-/// Иконка пункта меню в шапке.
-#[derive(Clone, Copy)]
-pub(super) enum MenuIcon {
-    Globe,
-    Gear,
+pub(super) fn draw_magnifier(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+    draw_magnifier_at(ui.painter(), rect.center(), 11.0, c_accent(), 2.0);
 }
 
-/// Пункт меню с векторной иконкой: вся область (иконка + текст) кликабельна.
-pub(super) fn menu_item(ui: &mut egui::Ui, icon: MenuIcon, text: &str) -> egui::Response {
+/// Иконка кнопки/пункта меню.
+#[derive(Clone, Copy)]
+pub(super) enum MenuIcon {
+    List,
+    Gear,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+pub(super) fn draw_list_at(p: &egui::Painter, c: egui::Pos2) {
+    let color = c_neutral_text();
+    let stroke = egui::Stroke::new(1.35_f32, color);
+    for dy in [-4.0_f32, 0.0, 4.0] {
+        p.circle_filled(egui::pos2(c.x - 5.5, c.y + dy), 1.05, color);
+        p.line_segment(
+            [
+                egui::pos2(c.x - 2.3, c.y + dy),
+                egui::pos2(c.x + 5.5, c.y + dy),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// Кнопка панели инструментов в стиле нового макета: белая, тонкая рамка,
+/// скругление 6px, синий hover; опциональная иконка слева.
+pub(super) fn toolbar_button(
+    ui: &mut egui::Ui,
+    icon: Option<MenuIcon>,
+    text: &str,
+    active: bool,
+) -> egui::Response {
     let galley =
         ui.painter()
             .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), c_text());
-    let icon_w = 14.0;
-    let gap = 4.0;
-    let pad_x = 6.0;
-    let w = pad_x * 2.0 + icon_w + gap + galley.size().x;
-    let h = (galley.size().y + 12.0).max(26.0);
+    let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
+    let gap = if icon.is_some() { 7.0 } else { 0.0 };
+    let h = 36.0_f32;
+    let w = 26.0 + icon_w + gap + galley.size().x;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::Rounding::same(8.0), c_hover());
-    }
-    let cy = rect.center().y;
-    let icon_center = egui::pos2(rect.left() + pad_x + icon_w / 2.0, cy);
+    let fill = if active {
+        c_chip_active_bg()
+    } else if resp.hovered() {
+        egui::Color32::from_rgb(237, 244, 252)
+    } else {
+        c_window()
+    };
+    let border = if active || resp.hovered() {
+        c_search_border()
+    } else {
+        c_border()
+    };
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(6.0),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+    );
     let p = ui.painter();
-    match icon {
-        MenuIcon::Globe => draw_globe_at(p, icon_center),
-        MenuIcon::Gear => draw_gear_at(p, icon_center),
+    let cy = rect.center().y;
+    if let Some(icon) = icon {
+        let ic = egui::pos2(rect.left() + 13.0 + 7.0, cy);
+        match icon {
+            MenuIcon::List => draw_list_at(p, ic),
+            MenuIcon::Gear => draw_gear_at(p, ic),
+            _ => {}
+        }
     }
+    let text_color = if active { c_accent_text() } else { c_text() };
     p.galley(
         egui::pos2(
-            rect.left() + pad_x + icon_w + gap,
+            rect.left() + 13.0 + icon_w + gap,
             cy - galley.size().y / 2.0,
         ),
         galley,
-        c_text(),
+        text_color,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Глобус: окружность с меридианом и экватором.
-pub(super) fn draw_globe_at(p: &egui::Painter, c: egui::Pos2) {
-    let stroke = egui::Stroke::new(1.2_f32, c_muted());
-    p.circle_stroke(c, 5.8, stroke);
-    p.line_segment(
-        [egui::pos2(c.x, c.y - 5.8), egui::pos2(c.x, c.y + 5.8)],
-        stroke,
+/// Компактная квадратная кнопка-иконка (шестерёнка настроек).
+pub(super) fn toolbar_icon_button(ui: &mut egui::Ui, icon: MenuIcon) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 36.0), egui::Sense::click());
+    let fill = if resp.hovered() {
+        egui::Color32::from_rgb(237, 244, 252)
+    } else {
+        c_window()
+    };
+    let border = if resp.hovered() {
+        c_search_border()
+    } else {
+        c_border()
+    };
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(6.0),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
     );
-    p.line_segment(
-        [egui::pos2(c.x - 5.8, c.y), egui::pos2(c.x + 5.8, c.y)],
-        stroke,
-    );
-    p.add(egui::Shape::line(
-        (0..=16)
-            .map(|i| {
-                let a = std::f32::consts::TAU * i as f32 / 16.0;
-                egui::pos2(c.x + 3.2 * a.sin(), c.y - 5.8 * a.cos())
-            })
-            .collect(),
-        stroke,
-    ));
+    match icon {
+        MenuIcon::Gear => draw_gear_at(ui.painter(), rect.center()),
+        MenuIcon::List => draw_list_at(ui.painter(), rect.center()),
+        _ => {}
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Стандартная кнопка управления окном (46×48, как в Windows 11): свернуть,
+/// развернуть/восстановить, закрыть (красный hover у закрытия).
+pub(super) fn window_control_button(
+    ui: &mut egui::Ui,
+    icon: MenuIcon,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(46.0, 48.0), egui::Sense::click());
+    let is_close = matches!(icon, MenuIcon::Close);
+    let hovered = resp.hovered();
+    let fill = if hovered {
+        if is_close {
+            egui::Color32::from_rgb(232, 17, 35)
+        } else {
+            egui::Color32::from_rgb(228, 234, 241)
+        }
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let color = if hovered && is_close {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(86, 98, 112)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, egui::Rounding::same(0.0), fill);
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.35_f32, color);
+    match icon {
+        MenuIcon::Minimize => {
+            p.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y + 0.5),
+                    egui::pos2(c.x + 5.0, c.y + 0.5),
+                ],
+                stroke,
+            );
+        }
+        MenuIcon::Maximize => {
+            p.rect_stroke(
+                egui::Rect::from_min_max(
+                    egui::pos2(c.x - 5.0, c.y - 5.0),
+                    egui::pos2(c.x + 5.0, c.y + 5.0),
+                ),
+                egui::Rounding::same(1.0),
+                stroke,
+            );
+        }
+        MenuIcon::Restore => {
+            let front = egui::Rect::from_min_max(
+                egui::pos2(c.x - 4.0, c.y - 3.0),
+                egui::pos2(c.x + 5.0, c.y + 5.0),
+            );
+            let back = egui::Rect::from_min_max(
+                egui::pos2(c.x - 5.0, c.y - 5.0),
+                egui::pos2(c.x + 3.0, c.y + 3.0),
+            );
+            p.rect_stroke(front, egui::Rounding::same(1.0), stroke);
+            p.line_segment(
+                [
+                    egui::pos2(back.left(), back.bottom()),
+                    egui::pos2(back.left(), back.top()),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(back.left(), back.top()),
+                    egui::pos2(back.right(), back.top()),
+                ],
+                stroke,
+            );
+        }
+        MenuIcon::Close => {
+            let s = 4.8;
+            p.line_segment([c + egui::vec2(-s, -s), c + egui::vec2(s, s)], stroke);
+            p.line_segment([c + egui::vec2(-s, s), c + egui::vec2(s, -s)], stroke);
+        }
+        _ => {}
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 /// Шестерёнка: окружность с зубцами.
@@ -157,29 +299,6 @@ pub(super) fn draw_arrows(ui: &mut egui::Ui) {
     );
 }
 
-/// Пункт меню в шапке — плоский текст с мягким hover; кликабельна вся строка.
-pub(super) fn menu_text(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), c_text());
-    let pad_x = 8.0;
-    let size = egui::vec2(
-        galley.size().x + pad_x * 2.0,
-        (galley.size().y + 12.0).max(26.0),
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::Rounding::same(10.0), c_hover());
-    }
-    ui.painter().galley(
-        egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0),
-        galley,
-        c_text(),
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// Векторная кнопка закрытия/скрытия в трей: «✕» в системном шрифте
 /// отображался квадратом (тофу), поэтому рисуем две линии сами.
 pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
@@ -200,21 +319,33 @@ pub(super) fn close_button(ui: &mut egui::Ui) -> egui::Response {
 /// Кнопка-фильтр (чип): активная — нежно-голубая #EFF6FF с текстом #1E40AF,
 /// нейтральные — белые с мягкой обводкой; скругление 10px.
 pub(super) fn chip(ui: &mut egui::Ui, text: &str, active: bool) -> egui::Response {
-    let (fill, color, border) = if active {
-        (c_chip_active_bg(), c_accent(), c_chip_active_border())
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, c_text());
+    let size = egui::vec2(galley.size().x + 26.0, 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if active {
+        c_chip_active_bg()
+    } else if resp.hovered() {
+        c_hover()
     } else {
-        (c_window(), c_neutral_text(), c_border())
+        egui::Color32::TRANSPARENT
     };
-    let label = egui::RichText::new(text).color(color).size(12.5);
-    let label = if active { label.strong() } else { label };
-    egui::Frame::none()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, border))
-        .rounding(egui::Rounding::same(10.0))
-        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
-        .show(ui, |ui| ui.label(label))
-        .response
-        .interact(egui::Sense::click())
+    ui.painter()
+        .rect_filled(rect, egui::Rounding::same(6.0), fill);
+    let color = if active {
+        c_accent_text()
+    } else {
+        c_neutral_text()
+    };
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    if active {
+        ui.painter().galley(pos, galley.clone(), color);
+    }
+    ui.painter().galley(pos, galley, color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Заголовок логического блока настроек («Системные», «Настройки поиска»).
@@ -274,27 +405,55 @@ pub(super) fn esc_badge(ui: &mut egui::Ui) -> egui::Response {
     } else {
         egui::Color32::from_rgb(248, 250, 252)
     };
-    egui::Frame::none()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, c_border()))
-        .rounding(egui::Rounding::same(7.0))
-        .inner_margin(egui::Margin::symmetric(7.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new("Esc").color(c_muted()).size(10.5))
-        })
-        .response
+    let galley = ui.painter().layout_no_wrap(
+        "Esc".to_owned(),
+        egui::FontId::proportional(10.5),
+        c_muted(),
+    );
+    let size = egui::vec2(galley.size().x + 12.0, galley.size().y + 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(4.0),
+        fill,
+        egui::Stroke::new(1.0_f32, c_border()),
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        c_muted(),
+    );
+    resp
 }
 
 /// Кнопка-пилюля (обновление индекса): белая с обводкой.
 pub(super) fn pill_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    egui::Frame::none()
-        .fill(c_window())
-        .stroke(egui::Stroke::new(1.0_f32, c_border()))
-        .rounding(egui::Rounding::same(10.0))
-        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(c_text()).size(12.5))
-        })
-        .response
-        .interact(egui::Sense::click())
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.5), c_text());
+    let size = egui::vec2(galley.size().x + 24.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.hovered() {
+        egui::Color32::from_rgb(237, 244, 252)
+    } else {
+        c_window()
+    };
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(6.0),
+        fill,
+        egui::Stroke::new(1.0_f32, c_border()),
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        c_text(),
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

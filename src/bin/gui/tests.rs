@@ -96,42 +96,34 @@ fn app_title_colors_have_high_contrast_on_light_and_dark_panels() {
 }
 
 #[test]
-fn app_icon_has_soft_document_steel_lens_and_light_outline() {
+fn app_icon_matches_new_blue_document_and_magnifier() {
     let icon = app_icon_data();
     assert_eq!((icon.width, icon.height), (256, 256));
     assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     assert_eq!(icon.rgba[3], 0, "прозрачное поле вокруг скруглённой иконки");
     let mut opaque = 0usize;
-    let mut steel = 0usize;
-    let mut light = 0usize;
+    let mut blue = 0usize;
+    let mut white = 0usize;
     for px in icon.rgba.as_chunks::<4>().0 {
         let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
         if a > 180 {
             opaque += 1;
-            if b > r.saturating_add(30) && g > 90 && b > 130 {
-                steel += 1;
+            if b > r.saturating_add(40) && g > 60 && b > 120 {
+                blue += 1;
             }
-            if r > 190 && g > 200 && b > 210 {
-                light += 1;
+            if r > 210 && g > 210 && b > 210 {
+                white += 1;
             }
         }
     }
-    assert!(opaque > 20_000, "иконка должна быть плотной: {opaque}");
+    assert!(opaque > 30_000, "иконка должна быть плотной: {opaque}");
+    assert!(blue > 20_000, "синяя плитка/лупа новой иконки: {blue}");
+    assert!(white > 8_000, "белый лист и лупа новой иконки: {white}");
+    let edge = &icon.rgba[(20 * 256 + 128) * 4..(20 * 256 + 128) * 4 + 4];
+    assert!(edge[3] > 200, "верхний край плитки непрозрачен");
     assert!(
-        steel > 3_000,
-        "нужна спокойная сине-стальная лупа/плашка: {steel}"
-    );
-    assert!(
-        light > 5_000,
-        "нужен мягкий светлый лист документа/контур: {light}"
-    );
-    // Верхняя кромка скруглённой плашки — светлый серебристый контур,
-    // не сливающийся со светлым фоном и не неоновый.
-    let edge = &icon.rgba[(10 * 256 + 128) * 4..(10 * 256 + 128) * 4 + 4];
-    assert!(edge[3] > 200, "контур должен быть непрозрачным");
-    assert!(
-        edge[0] > 180 && edge[1] > 200 && edge[2] > 220,
-        "верхний контур должен быть мягким светло-серым: {edge:?}"
+        edge[2] > edge[0].saturating_add(40) && edge[1] > 60,
+        "край плитки должен быть синим: {edge:?}"
     );
 }
 
@@ -557,17 +549,51 @@ fn found_count_uses_real_total_instead_of_limit() {
 }
 
 #[test]
+fn ico_contains_multiple_sizes_for_windows_scaling() {
+    let bytes: &[u8] = include_bytes!("../../../assets/poiskovik.ico");
+    assert!(bytes.len() > 1024);
+    assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0);
+    assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]), 1);
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    assert!(count >= 5, "в ICO должно быть несколько размеров: {count}");
+    let mut sizes = Vec::new();
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if bytes[off] == 0 {
+            256
+        } else {
+            bytes[off] as usize
+        };
+        let h = if bytes[off + 1] == 0 {
+            256
+        } else {
+            bytes[off + 1] as usize
+        };
+        assert_eq!(w, h, "ICO содержит квадратные значки");
+        sizes.push(w);
+    }
+    for want in [16, 32, 48, 256] {
+        assert!(sizes.contains(&want), "в ICO нет размера {want}: {sizes:?}");
+    }
+}
+
+#[test]
 fn light_palette_matches_mockup() {
-    assert_eq!(C_BG, egui::Color32::from_rgb(248, 250, 252));
+    assert_eq!(C_BG, egui::Color32::from_rgb(248, 249, 251));
     assert_eq!(C_WINDOW, egui::Color32::from_rgb(255, 255, 255));
-    assert_eq!(C_BORDER, egui::Color32::from_rgb(226, 232, 240));
-    assert_eq!(C_TEXT, egui::Color32::from_rgb(30, 41, 59));
-    assert_eq!(C_MUTED, egui::Color32::from_rgb(100, 116, 139));
-    assert_eq!(C_CHIP_ACTIVE_BG, egui::Color32::from_rgb(239, 246, 255));
-    assert_eq!(C_ACCENT, egui::Color32::from_rgb(30, 64, 175));
-    assert_eq!(C_SELECTED, egui::Color32::from_rgb(241, 245, 249));
+    assert_eq!(C_BORDER, egui::Color32::from_rgb(226, 232, 239));
+    assert_eq!(C_TEXT, egui::Color32::from_rgb(32, 41, 54));
+    assert_eq!(C_MUTED, egui::Color32::from_rgb(107, 119, 135));
+    assert_eq!(C_CHIP_ACTIVE_BG, egui::Color32::from_rgb(227, 239, 252));
+    assert_eq!(C_ACCENT, egui::Color32::from_rgb(23, 107, 193));
+    assert_eq!(C_ACCENT_TEXT, egui::Color32::from_rgb(7, 94, 174));
+    assert_eq!(C_SELECTED, egui::Color32::from_rgb(241, 247, 254));
+    assert_eq!(C_HOVER, egui::Color32::from_rgb(232, 238, 245));
+    assert_eq!(C_TITLEBAR, egui::Color32::from_rgb(242, 245, 249));
+    assert_eq!(C_SEARCH_BORDER, egui::Color32::from_rgb(185, 201, 220));
+    assert_eq!(C_EMPTY_BG, egui::Color32::from_rgb(238, 245, 253));
     assert_eq!(C_HIGHLIGHT, egui::Color32::from_rgb(254, 240, 138));
-    assert_eq!(C_ONLINE, egui::Color32::from_rgb(74, 124, 94));
+    assert_eq!(C_ONLINE, egui::Color32::from_rgb(53, 141, 91));
     assert_eq!(C_PDF, egui::Color32::from_rgb(180, 83, 75));
     assert_eq!(C_XLS, egui::Color32::from_rgb(79, 138, 107));
     assert_eq!(C_DOC, egui::Color32::from_rgb(74, 111, 165));

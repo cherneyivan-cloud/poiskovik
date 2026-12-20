@@ -174,6 +174,8 @@ struct App {
     /// Индекс есть на диске, но не читается: автоиндексация запрещена, чтобы не
     /// перезаписать его пустым результатом.
     index_error: bool,
+    /// Выполняется фоновый поиск по текущему запросу.
+    searching: bool,
     /// Индекс ещё читается с диска в фоне (окно уже показано).
     loading: bool,
     /// Пока идёт фоновое чтение индекса, пришёл ещё один запрос перечитать:
@@ -316,6 +318,7 @@ impl App {
             egui_ctx: cc.egui_ctx.clone(),
             hits_total: 0,
             index_error: false,
+            searching: false,
             loading: true,
             reload_pending: None,
             counts_cache: None,
@@ -851,14 +854,14 @@ impl App {
 
     /// Ставит окно по центру экрана (один раз) и не даёт ему выйти за пределы монитора.
     fn center_window(&mut self, ctx: &egui::Context) {
-        let (want_w, want_h) = (900.0_f32, 600.0_f32);
+        let (want_w, want_h) = (1140.0_f32, 710.0_f32);
         // monitor_size уже в логических точках — сравниваем с размером окна напрямую.
         let mon = ctx
             .input(|i| i.viewport().monitor_size)
             .filter(|s| s.x > 1.0 && s.y > 1.0);
         if let Some(mon) = mon {
-            let w = want_w.min((mon.x - 48.0).max(640.0));
-            let h = want_h.min((mon.y - 80.0).max(420.0));
+            let w = want_w.min((mon.x - 48.0).max(760.0));
+            let h = want_h.min((mon.y - 80.0).max(540.0));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
             let x = ((mon.x - w) / 2.0).max(0.0);
             let y = ((mon.y - h) / 2.0).max(0.0);
@@ -872,8 +875,8 @@ impl App {
             };
             // SAFETY: GetSystemMetrics — чистый запрос размеров экрана.
             let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-            let x = (w - 900).max(0) / 2;
-            let y = (h - 600).max(0) / 2;
+            let x = (w - 1140).max(0) / 2;
+            let y = (h - 710).max(0) / 2;
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                 x as f32, y as f32,
             )));
@@ -1014,13 +1017,16 @@ impl App {
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         let Some(index) = self.index.clone() else {
+            self.searching = false;
             self.apply_search_results(generation, Vec::new(), 0);
             return;
         };
         if !query_ready(&self.query) {
+            self.searching = false;
             self.apply_search_results(generation, Vec::new(), 0);
             return;
         }
+        self.searching = true;
         // Поиск — в фоновый поток: тяжёлый запрос не должен замораживать окно.
         let query = self.query.clone();
         let filter = self.filter;
@@ -1089,6 +1095,7 @@ impl App {
         if generation != self.search_generation {
             return;
         }
+        self.searching = false;
         self.hits = hits;
         self.hits_total = total;
         self.hits_version = self.hits_version.wrapping_add(1);
@@ -1374,16 +1381,6 @@ impl SortMode {
             SortMode::Days7 => "Изменены за 7 дней",
             SortMode::Days30 => "Изменены за 30 дней",
             SortMode::Days365 => "Изменены за 365 дней",
-        }
-    }
-
-    fn short_label(self) -> &'static str {
-        match self {
-            SortMode::Relevance => "по релевантности",
-            SortMode::Today => "сегодня",
-            SortMode::Days7 => "7 дней",
-            SortMode::Days30 => "30 дней",
-            SortMode::Days365 => "365 дней",
         }
     }
 
@@ -1947,9 +1944,10 @@ fn main() -> eframe::Result<()> {
     blocking_hook::spawn();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 600.0])
+            .with_inner_size([1140.0, 710.0])
+            .with_min_inner_size([760.0, 540.0])
             .with_decorations(false)
-            .with_resizable(false)
+            .with_resizable(true)
             .with_transparent(true)
             .with_always_on_top()
             .with_clamp_size_to_monitor_size(true)

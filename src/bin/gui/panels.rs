@@ -11,30 +11,114 @@ use super::*;
 pub(super) fn show_styled_panel(
     ctx: &egui::Context,
     id_salt: &str,
+    pad: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     egui::CentralPanel::default()
         .frame(egui::Frame::none())
         .show(ctx, |ui| {
+            let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+            let outer = if maximized { 0.0 } else { 12.0 };
+            let radius = if maximized { 0.0 } else { 12.0 };
+            let rect = ui.available_rect_before_wrap();
+            if !maximized {
+                // Ручки изменения размера по краям прозрачного поля: окно без
+                // системной рамки остаётся resizable при любом DPI.
+                let wr = rect.shrink(outer);
+                let edge = 7.0_f32;
+                let corner = 14.0_f32;
+                let zones = [
+                    (
+                        "resize-w",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.left(), wr.top() + corner),
+                            egui::pos2(wr.left() + edge, wr.bottom() - corner),
+                        ),
+                        egui::viewport::ResizeDirection::West,
+                    ),
+                    (
+                        "resize-e",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.right() - edge, wr.top() + corner),
+                            egui::pos2(wr.right(), wr.bottom() - corner),
+                        ),
+                        egui::viewport::ResizeDirection::East,
+                    ),
+                    (
+                        "resize-n",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.left() + corner, wr.top()),
+                            egui::pos2(wr.right() - corner, wr.top() + edge),
+                        ),
+                        egui::viewport::ResizeDirection::North,
+                    ),
+                    (
+                        "resize-s",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.left() + corner, wr.bottom() - edge),
+                            egui::pos2(wr.right() - corner, wr.bottom()),
+                        ),
+                        egui::viewport::ResizeDirection::South,
+                    ),
+                    (
+                        "resize-nw",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.left(), wr.top()),
+                            egui::pos2(wr.left() + corner, wr.top() + corner),
+                        ),
+                        egui::viewport::ResizeDirection::NorthWest,
+                    ),
+                    (
+                        "resize-ne",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.right() - corner, wr.top()),
+                            egui::pos2(wr.right(), wr.top() + corner),
+                        ),
+                        egui::viewport::ResizeDirection::NorthEast,
+                    ),
+                    (
+                        "resize-sw",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.left(), wr.bottom() - corner),
+                            egui::pos2(wr.left() + corner, wr.bottom()),
+                        ),
+                        egui::viewport::ResizeDirection::SouthWest,
+                    ),
+                    (
+                        "resize-se",
+                        egui::Rect::from_min_max(
+                            egui::pos2(wr.right() - corner, wr.bottom() - corner),
+                            egui::pos2(wr.right(), wr.bottom()),
+                        ),
+                        egui::viewport::ResizeDirection::SouthEast,
+                    ),
+                ];
+                for (tag, zone, dir) in zones {
+                    let resp = ui.interact(zone, ui.id().with((tag, id_salt)), egui::Sense::drag());
+                    if resp.drag_started() || resp.clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                    }
+                }
+            }
             // Фон регистрируется до содержимого: кнопки, поля и прокрутка
             // получают клики первыми, а пустая область/заголовок двигают окно.
             let window_bg = ui.interact(
-                ui.available_rect_before_wrap(),
+                rect,
                 ui.id().with(("window_bg_drag", id_salt)),
                 egui::Sense::click_and_drag(),
             );
             let frame = egui::Frame::none()
                 .fill(c_bg())
                 .stroke(egui::Stroke::new(1.0_f32, c_border()))
-                .rounding(egui::Rounding::same(16.0))
+                .rounding(egui::Rounding::same(radius))
                 .shadow(egui::epaint::Shadow {
                     offset: egui::vec2(0.0, 10.0),
-                    blur: 28.0,
+                    blur: 36.0,
                     spread: 0.0,
-                    color: egui::Color32::from_black_alpha(30),
+                    color: egui::Color32::from_black_alpha(36),
                 })
-                .outer_margin(egui::Margin::same(16.0))
-                .inner_margin(egui::Margin::same(16.0));
+                .outer_margin(egui::Margin::same(outer))
+                .inner_margin(egui::Margin::same(pad));
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 add_contents(ui);
@@ -354,7 +438,7 @@ impl App {
     /// Окно настроек: системные параметры, папки поиска и сведения об индексе.
     pub(super) fn draw_settings_panel(&mut self, ctx: &egui::Context) {
         let index_dir = storage::index_dir();
-        show_styled_panel(ctx, "settings", |ui| {
+        show_styled_panel(ctx, "settings", 22.0, |ui| {
             ui.set_min_height(ui.available_height());
             let (back, hide) = panel_header(ui, "Вернуться к поиску");
             if back {
@@ -783,7 +867,7 @@ impl App {
 
     /// Панель «Индекс» с главного экрана — в том же стиле, что и основное окно.
     pub(super) fn draw_index_info_panel(&mut self, ctx: &egui::Context) {
-        show_styled_panel(ctx, "index-info", |ui| {
+        show_styled_panel(ctx, "index-info", 22.0, |ui| {
             ui.set_min_height(ui.available_height());
             let (back, hide) = panel_header(ui, "Вернуться к поиску");
             if back {

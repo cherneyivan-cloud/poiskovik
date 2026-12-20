@@ -43,8 +43,10 @@ if "mistralai" not in sys.modules:
     _stub.Mistral = type("Mistral", (), {})
     sys.modules["mistralai"] = _stub
 
+import win32api
+import win32con
+
 from windows_use.agent.desktop.service import Desktop  # noqa: E402
-from windows_use.uia import SetClipboardText  # noqa: E402
 
 PORT = 0  # выбирается свободный перед запуском сервера
 
@@ -135,15 +137,28 @@ def close_window(desktop: Desktop, handle: int) -> None:
         pass
 
 
+def press_key(vk: int, ctrl: bool = False) -> None:
+    """Нажатие клавиши через Win32 keybd_event (SendKeys в этой среде не держит Ctrl)."""
+    if ctrl:
+        win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
+        time.sleep(0.04)
+    win32api.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.04)
+    win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+    time.sleep(0.04)
+    if ctrl:
+        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
 def set_query(desktop: Desktop, field: tuple[int, int], text: str) -> None:
-    """Вставляет текст через буфер обмена: не зависит от раскладки клавиатуры."""
+    """Очищает поле (Ctrl+A, Backspace) и вводит текст через SendKeys."""
     desktop.click(field, clicks=1)
-    desktop.shortcut("ctrl+a")
+    time.sleep(0.2)
+    press_key(ord("A"), ctrl=True)
     time.sleep(0.1)
-    desktop.shortcut("backspace")
-    SetClipboardText(text)
+    press_key(win32con.VK_BACK)
     time.sleep(0.1)
-    desktop.shortcut("ctrl+v")
+    desktop.type(field, text=text)
     time.sleep(0.2)
 
 
@@ -220,8 +235,8 @@ def main() -> int:
                 f"{moved_box.left},{moved_box.top} -> {again_box.left},{again_box.top}",
             )
             box = again_box
-            # Поле поиска — в карточке ниже шапки (окно 900x600).
-            field = (box.left + box.width // 2, box.top + 95)
+            # Поле поиска — в верхней трети окна, под заголовком «Поиск файлов».
+            field = (box.left + box.width // 2, box.top + int(box.height * 0.315))
             set_query(desktop, field, "abc")
             time.sleep(1.5)
             alive = app.poll() is None

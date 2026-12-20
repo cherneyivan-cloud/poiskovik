@@ -30,9 +30,20 @@
         </Component>
       </Directory>
     </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="{B2C3D4E5-2222-4333-9444-1234567890AC}">
+        <Shortcut Id="PoiskovikDesktopShortcut"
+                  Name="Поисковик"
+                  Target="[INSTALLFOLDER]poiskovik.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Poiskovik" Name="desktopShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
     <Feature Id="Main" Title="Поисковик" Level="1">
       <ComponentGroupRef Id="AppComponents" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
     </Feature>
   </Package>
 
