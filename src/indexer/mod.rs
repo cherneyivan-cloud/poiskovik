@@ -83,14 +83,22 @@ pub struct ScanConfig {
 
 impl ScanConfig {
     /// Конфигурация с набором пропусков по умолчанию.
+    ///
+    /// В тестовом режиме Outlook (`GDESKTOP_OUTLOOK=1`) `pst`/`ost` убираются
+    /// из списка пропускаемых расширений; по умолчанию они не сканируются.
     pub fn with_defaults(roots: Vec<PathBuf>) -> Self {
+        let mut skip_extensions: Vec<String> = DEFAULT_SKIP_EXTENSIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if pst::outlook_test_mode() {
+            skip_extensions
+                .retain(|e| !e.eq_ignore_ascii_case("pst") && !e.eq_ignore_ascii_case("ost"));
+        }
         Self {
             roots,
             skip_dirs: DEFAULT_SKIP_DIRS.iter().map(|s| s.to_string()).collect(),
-            skip_extensions: DEFAULT_SKIP_EXTENSIONS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            skip_extensions,
         }
     }
 }
@@ -301,13 +309,14 @@ pub fn default_content_budget() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// Собирает документы для одного файла: обычно один, но zip раскрывается в несколько.
+/// Собирает документы для одного файла: обычно один, но zip/mbox/PST раскрываются в несколько.
 fn build_documents_cached(
     id: DocId,
     path: &Path,
     skip_extensions: &[String],
     cache: &HashMap<&str, &Document>,
     budget: &ContentBudget,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<Vec<(Document, bool)>> {
     let meta = fs::metadata(path)?;
     build_documents_with_meta(
@@ -318,6 +327,7 @@ fn build_documents_cached(
         budget,
         meta.len(),
         mtime_ms(&meta),
+        cancel,
     )
 }
 
@@ -332,6 +342,7 @@ fn build_documents_with_meta(
     budget: &ContentBudget,
     size: u64,
     mtime: i64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<Vec<(Document, bool)>> {
     let name = file_name(path);
     let kind = classify::classify(&name, skip_extensions);
@@ -354,8 +365,51 @@ fn build_documents_with_meta(
     if kind == classify::Kind::Mbox {
         return build_mbox_documents(path, cache, budget, size, mtime);
     }
+    if matches!(kind, classify::Kind::Pst | classify::Kind::Ost) {
+        return build_outlook_documents(path, cache, budget, size, mtime, cancel);
+    }
     build_document_with_meta(id, path, skip_extensions, cache, budget, size, mtime)
         .map(|pair| vec![pair])
+}
+
+/// Элементы Outlook PST/OST — каждый отдельным документом (`pst://<путь>#<Entry.id>`).
+fn build_outlook_documents(
+    path: &Path,
+    cache: &HashMap<&str, &Document>,
+    budget: &ContentBudget,
+    size: u64,
+    mtime: i64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Vec<(Document, bool)>> {
+    let prefix = pst::outlook_doc_prefix(path);
+    if budget.remaining() == 0 {
+        return Ok(Vec::new());
+    }
+    let docs = match pst::read_outlook_documents(path, mtime, cancel) {
+        Ok(docs) => docs,
+        Err(err) => {
+            // Временная ошибка (файл занят Outlook, сбой парсера): в не-потоковом
+            // скане сохраняем ранее извлечённые элементы из кэша.
+            let previous: Vec<(Document, bool)> = cache
+                .values()
+                .filter(|doc| doc.path.starts_with(&prefix))
+                .map(|doc| ((*doc).clone(), true))
+                .collect();
+            if !previous.is_empty() {
+                return Ok(previous);
+            }
+            return Err(io::Error::other(err));
+        }
+    };
+    let mut kept = Vec::with_capacity(docs.len());
+    for doc in docs {
+        if !doc.content.is_empty() && !budget.charge(doc.content.len() as u64) {
+            break;
+        }
+        kept.push((doc, false));
+    }
+    let _ = size;
+    Ok(kept)
 }
 
 /// Документы писем из `.mbox` — каждое письмо отдельным документом (как в GDS),
@@ -852,6 +906,7 @@ pub fn parse_candidates(
                             &config.skip_extensions,
                             &cache,
                             &budget,
+                            cancel,
                         )
                     });
                     progress
@@ -997,13 +1052,41 @@ pub fn stream_file(
     budget: &ContentBudget,
     limiter: Option<&HeavyLimiter>,
 ) -> io::Result<StreamFile> {
+    stream_file_controlled(
+        path,
+        id,
+        skip_extensions,
+        prev,
+        containers,
+        budget,
+        limiter,
+        None,
+    )
+}
+
+/// Как [`stream_file`], но с проверкой отмены (в том числе во время разбора
+/// PST/OST в воркере — процесс убивается, если пользователь поставил паузу).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_file_controlled(
+    path: &Path,
+    id: DocId,
+    skip_extensions: &[String],
+    prev: &crate::storage::DocInfoMap,
+    containers: &crate::storage::ContainerMap,
+    budget: &ContentBudget,
+    limiter: Option<&HeavyLimiter>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<StreamFile> {
     let meta = fs::metadata(path)?;
     let size = meta.len();
     let mtime = mtime_ms(&meta);
     let key = path.to_string_lossy();
     let name = file_name(path);
     let kind = classify::classify(&name, skip_extensions);
-    let is_container = matches!(kind, classify::Kind::Zip | classify::Kind::Mbox);
+    let is_container = matches!(
+        kind,
+        classify::Kind::Zip | classify::Kind::Mbox | classify::Kind::Pst | classify::Kind::Ost
+    );
     if is_container {
         if let Some(info) = containers.get(key.as_ref())
             && info.mtime_ms == mtime
@@ -1021,7 +1104,16 @@ pub fn stream_file(
     let parse = || {
         guarded(|| {
             let cache: HashMap<&str, &Document> = HashMap::new();
-            build_documents_with_meta(id, path, skip_extensions, &cache, budget, size, mtime)
+            build_documents_with_meta(
+                id,
+                path,
+                skip_extensions,
+                &cache,
+                budget,
+                size,
+                mtime,
+                cancel,
+            )
         })
     };
     let docs = match limiter {

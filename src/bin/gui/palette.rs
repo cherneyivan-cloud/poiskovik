@@ -842,6 +842,7 @@ impl App {
                 Filter::Sheets,
                 Filter::Docs,
                 Filter::Dwg,
+                Filter::Outlook,
             ] {
                 if chip(ui, filter.label(), self.filter == filter).clicked() {
                     self.filter = filter;

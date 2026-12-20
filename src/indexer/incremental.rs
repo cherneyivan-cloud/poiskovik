@@ -47,6 +47,7 @@ fn norm_path(path: &str) -> String {
 
 /// Относится ли путь документа к удалённому файлу/каталогу `target`.
 fn matches_removed(candidate: &str, target: &str) -> bool {
+    let candidate = candidate.strip_prefix("pst://").unwrap_or(candidate);
     let c = norm_path(candidate);
     let t = norm_path(target.trim_end_matches(['\\', '/']));
     if c == t {
@@ -66,10 +67,14 @@ fn matches_removed(candidate: &str, target: &str) -> bool {
     false
 }
 
-/// Внутренний документ контейнера (`container!entry` / `container#N`)?
+/// Внутренний документ контейнера (`container!entry` / `container#N` /
+/// `pst://container#id`)?
 fn is_container_child(candidate: &str, container: &str) -> bool {
-    let c = norm_path(candidate);
     let normalized = norm_path(container);
+    if let Some(rest) = candidate.strip_prefix("pst://") {
+        return norm_path(rest).starts_with(&format!("{normalized}#"));
+    }
+    let c = norm_path(candidate);
     c.starts_with(&format!("{normalized}!")) || c.starts_with(&format!("{normalized}#"))
 }
 
@@ -305,7 +310,7 @@ fn apply_impl(
         if kind == Kind::Skip {
             continue;
         }
-        match indexer::stream_file(
+        match indexer::stream_file_controlled(
             &path,
             next_id,
             &config.skip_extensions,
@@ -313,6 +318,7 @@ fn apply_impl(
             &containers,
             &budget,
             Some(&limiter),
+            cancel,
         ) {
             Ok(StreamFile::Unchanged(_)) => {}
             Ok(StreamFile::Parsed { docs, container }) => {

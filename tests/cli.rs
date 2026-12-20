@@ -369,3 +369,111 @@ fn disabled_root_is_not_rescanned_and_docs_are_kept() {
     let _ = std::fs::remove_dir_all(&a_base);
     let _ = std::fs::remove_dir_all(&b_base);
 }
+
+#[test]
+fn outlook_pst_test_mode_index_search_and_worker() {
+    let root = temp_index_dir("outlook_root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/outlook/mail.pst"),
+        root.join("mail.pst"),
+    )
+    .unwrap();
+    let root_s = root.to_string_lossy().into_owned();
+    let index = temp_index_dir("outlook_index");
+    let index_s = index.to_string_lossy().into_owned();
+
+    let run_outlook = |args: &[&str], outlook: bool| -> (bool, String, String) {
+        let mut cmd = Command::new(bin());
+        cmd.args(args).current_dir(env!("CARGO_MANIFEST_DIR"));
+        if outlook {
+            cmd.env("GDESKTOP_OUTLOOK", "1");
+        } else {
+            cmd.env_remove("GDESKTOP_OUTLOOK");
+        }
+        let out = cmd.output().expect("запуск poiskovik");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok, out, err) = run_outlook(&["--index-dir", &index_s, "index", &root_s], true);
+    assert!(ok, "index Outlook не прошёл: {err}\n{out}");
+
+    let search_json = |query: &str| -> Vec<serde_json::Value> {
+        let (ok, out, err) = run_outlook(
+            &[
+                "--index-dir",
+                &index_s,
+                "search",
+                query,
+                "--json",
+                "-n",
+                "10",
+            ],
+            true,
+        );
+        assert!(ok, "search '{query}' не прошёл: {err}\n{out}");
+        serde_json::from_slice::<Vec<serde_json::Value>>(out.as_bytes())
+            .unwrap_or_else(|e| panic!("ожидался JSON для '{query}': {e}\n{out}"))
+    };
+
+    let hits = search_json("Analytical");
+    assert_eq!(hits.len(), 1, "поиск по телу: {hits:?}");
+    assert_eq!(hits[0]["title"], "Engine notes — draft");
+    assert!(
+        hits[0]["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("pst://")),
+        "путь Outlook: {}",
+        hits[0]["path"]
+    );
+
+    let hits = search_json("from:ada");
+    assert_eq!(
+        hits.len(),
+        2,
+        "фильтр from: (расширенный синтаксис по умолчанию): {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|h| h["title"] == "Engine notes — draft"),
+        "ожидалось письмо от Ada: {hits:?}"
+    );
+
+    let hits = search_json("subject:Newsletter");
+    assert_eq!(hits.len(), 1, "фильтр subject:: {hits:?}");
+    assert_eq!(hits[0]["title"], "Newsletter");
+
+    assert!(search_json("from:grace").is_empty());
+    assert!(search_json("to:grace@example.com").len() == 4);
+    assert!(search_json("cc:charles").len() == 4);
+    assert_eq!(search_json("category:email").len(), 4);
+
+    // По умолчанию (без GDESKTOP_OUTLOOK) PST пропускается и не индексируется.
+    let index_off = temp_index_dir("outlook_off_index");
+    let index_off_s = index_off.to_string_lossy().into_owned();
+    let (ok, _out, err) = run_outlook(&["--index-dir", &index_off_s, "index", &root_s], false);
+    assert!(ok, "index без тестового режима: {err}");
+    let (ok, out, err) = run_outlook(
+        &[
+            "--index-dir",
+            &index_off_s,
+            "search",
+            "Analytical",
+            "--json",
+        ],
+        false,
+    );
+    assert!(ok, "search без тестового режима: {err}");
+    let hits: Vec<serde_json::Value> = serde_json::from_slice(out.as_bytes()).unwrap();
+    assert!(
+        hits.is_empty(),
+        "PST не должен индексироваться без флага: {hits:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&index);
+    let _ = std::fs::remove_dir_all(&index_off);
+}

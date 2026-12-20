@@ -256,8 +256,21 @@ pub fn dedupe_roots(roots: &[String]) -> Vec<String> {
     out
 }
 
+/// [`root_covers`] для документа Outlook `pst://<путь>#<id>` проверяет
+/// покрытие по исходному файлу PST/OST.
+fn strip_outlook_document_path(path: &str) -> &str {
+    let Some(rest) = path.strip_prefix("pst://") else {
+        return path;
+    };
+    match rest.rsplit_once('#') {
+        Some((file, id)) if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) => file,
+        _ => rest,
+    }
+}
+
 /// `parent` совпадает с `child` или является его родительским каталогом.
 pub fn root_covers(parent: &str, child: &str) -> bool {
+    let child = strip_outlook_document_path(child);
     let p = root_key(parent);
     let c = root_key(child);
     if p.is_empty() || c.is_empty() {

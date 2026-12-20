@@ -100,6 +100,8 @@ fn extract_content(path: &Path, kind: Kind, size: u64) -> Extracted {
         Kind::Mbox => read_mbox(path, size),
         // Письма обрабатываются в `extract_with_size` (вместе с метаданными).
         Kind::Email | Kind::Msg | Kind::NameOnly | Kind::Skip => Extracted::default(),
+        // PST/OST раскрываются в отдельные документы в `build_documents_with_meta`.
+        Kind::Pst | Kind::Ost => Extracted::default(),
     }
 }
 

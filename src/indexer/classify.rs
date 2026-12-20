@@ -53,6 +53,10 @@ pub enum Kind {
     Email,
     /// Почтовый архив `.mbox`: несколько писем.
     Mbox,
+    /// Хранилище Outlook `.pst`: элементы (письма, встречи, контакты…) отдельными документами.
+    Pst,
+    /// Кэш Outlook `.ost` (тот же формат хранилища, что и PST).
+    Ost,
     /// Чертёж AutoCAD `.dwg`: текст/атрибуты/размеры/таблицы.
     Dwg,
     /// Чертёж DXF: те же текстовые сущности.
@@ -71,6 +75,8 @@ const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "tif", "tiff", "heic", "png"];
 const AUDIO_EXTS: &[&str] = &["mp3"];
 const EMAIL_EXTS: &[&str] = &["eml"];
 const MBOX_EXTS: &[&str] = &["mbox"];
+const PST_EXTS: &[&str] = &["pst"];
+const OST_EXTS: &[&str] = &["ost"];
 const DOC_EXTS: &[&str] = &["doc", "dot"];
 const XLS_EXTS: &[&str] = &["xls", "xlt"];
 const PPT_EXTS: &[&str] = &["ppt", "pps"];
@@ -210,6 +216,10 @@ fn kind_and_category(ext: &str) -> (Kind, Category) {
         (Kind::Email, Category::Email)
     } else if MBOX_EXTS.contains(&ext) {
         (Kind::Mbox, Category::Email)
+    } else if PST_EXTS.contains(&ext) {
+        (Kind::Pst, Category::Email)
+    } else if OST_EXTS.contains(&ext) {
+        (Kind::Ost, Category::Email)
     } else if ext == "dwg" {
         (Kind::Dwg, Category::File)
     } else if ext == "dxf" {
@@ -279,6 +289,20 @@ mod tests {
         assert_eq!(classify("me.vcf", &s), Kind::Vcf);
         assert_eq!(category_for("cal.ics"), Category::Calendar);
         assert_eq!(category_for("me.vcf"), Category::Contact);
+    }
+
+    #[test]
+    fn outlook_stores_classify_as_email_and_stay_skipped_by_default() {
+        let s = skip();
+        // В списке пропускаемых по умолчанию PST/OST остаются вне индекса.
+        assert_eq!(classify("mail.pst", &s), Kind::Skip);
+        assert_eq!(classify("mail.ost", &s), Kind::Skip);
+        // В тестовом режиме Outlook они классифицируются как почтовые хранилища.
+        let no_skip: Vec<String> = s.into_iter().filter(|e| e != "pst" && e != "ost").collect();
+        assert_eq!(classify("mail.PST", &no_skip), Kind::Pst);
+        assert_eq!(classify("mail.OST", &no_skip), Kind::Ost);
+        assert_eq!(category_for("mail.pst"), Category::Email);
+        assert_eq!(category_for("mail.ost"), Category::Email);
     }
 
     #[test]

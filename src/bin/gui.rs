@@ -1328,7 +1328,7 @@ impl App {
             // чтобы число найденных файлов совпадало с веб-страницей.
             let mut narrowed_hits: Option<usize> = None;
             if filter != Filter::All {
-                hits.retain(|h| filter.matches(&h.file_name));
+                hits.retain(|h| filter.matches(&h.path, &h.file_name));
                 narrowed = true;
                 narrowed_hits = Some(hits.len());
             }
@@ -1702,6 +1702,8 @@ enum Filter {
     Sheets,
     Docs,
     Dwg,
+    /// Элементы Outlook PST/OST (`pst://…`) — отдельная кнопка в главном окне.
+    Outlook,
 }
 
 impl Filter {
@@ -1712,17 +1714,21 @@ impl Filter {
             Filter::Sheets => "Таблицы",
             Filter::Docs => "Документы",
             Filter::Dwg => "DWG",
+            Filter::Outlook => "Outlook",
         }
     }
 
-    /// Подходит ли файл под фильтр (по расширению).
-    fn matches(self, file_name: &str) -> bool {
+    /// Подходит ли результат под фильтр (по пути/имени файла).
+    fn matches(self, path: &str, file_name: &str) -> bool {
+        if self == Filter::Outlook {
+            return path.starts_with("pst://");
+        }
         let ext = file_name
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
         match self {
-            Filter::All => true,
+            Filter::All | Filter::Outlook => true,
             Filter::Pdf => ext == "pdf",
             Filter::Sheets => matches!(
                 ext.as_str(),
@@ -2236,6 +2242,18 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--extract-worker") {
         poiskovik::indexer::parsers::parser_worker_loop();
+        std::process::exit(0);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--extract-outlook") {
+        let path = args
+            .get(pos + 1)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mtime = args
+            .get(pos + 2)
+            .and_then(|s| s.to_string_lossy().parse::<i64>().ok())
+            .unwrap_or(0);
+        poiskovik::indexer::pst::outlook_worker(&path, mtime);
         std::process::exit(0);
     }
     if let Some(pos) = args.iter().position(|a| a == "--extract-dwg") {

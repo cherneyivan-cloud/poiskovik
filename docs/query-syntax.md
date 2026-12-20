@@ -35,6 +35,7 @@
 | `intext:`, `allintext:`, `content:` | слова в содержимом | `allintext:"акт освидетельствования"` |
 | `under:`, `in:` | каталог и подкаталоги (префикс пути) | `under:"N:\проект"` |
 | `category:`, `type:` | категория документа | `category:web` |
+| `subject:`, `from:`, `to:`, `cc:`, `bcc:` | поля письма (`.eml`/`.mbox`/`.msg` и элементы Outlook PST/OST) | `from:ada`, `subject:Newsletter` |
 | `AROUND(N)` | слова не дальше N слов друг от друга | `"кино" AROUND(3) "Москва"` |
 | `define:`, `cache:`, `related:` | в локальном индексе — обычный поиск слова (веб-операторы) | `define:алгоритм` |
 | `site:` | только веб-история (для файлов не находит) | `site:example.com` |
@@ -58,6 +59,6 @@ inurl:ГИП allintext:смета
 - `src/search/advanced.rs` — лексер и парсер (дерево `Expr`);
 - `src/search/tantivy_engine.rs`, `build_advanced` — компиляция в Tantivy:
   `BooleanQuery` (Must/Should/MustNot), `PhraseQuery` (строгая фраза и `AROUND`),
-  термины по полям `name`/`path`/`content`/`ext`/`category`;
+  термины по полям `name`/`path`/`content`/`ext`/`category`/`email_*`;
 - подсветка совпадений и сниппеты берут слова из дерева условий;
 - при нулевой выдаче, как и раньше, выполняется префиксное раскрытие частичных слов.

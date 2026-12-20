@@ -159,23 +159,32 @@ fn empty_text_gives_no_roots() {
 
 #[test]
 fn filters_match_extensions() {
-    assert!(Filter::All.matches("a.docx"));
-    assert!(Filter::Pdf.matches("Схема.PDF"));
-    assert!(Filter::Sheets.matches("смета.xlsx"));
-    assert!(Filter::Sheets.matches("выгрузка.csv"));
-    assert!(!Filter::Sheets.matches("письмо.docx"));
-    assert!(Filter::Docs.matches("отчёт.docx"));
-    assert!(Filter::Docs.matches("readme.md"));
-    assert!(!Filter::Docs.matches("схема.pdf"));
+    assert!(Filter::All.matches("N:\\a.docx", "a.docx"));
+    assert!(Filter::Pdf.matches("N:\\Схема.PDF", "Схема.PDF"));
+    assert!(Filter::Sheets.matches("N:\\смета.xlsx", "смета.xlsx"));
+    assert!(Filter::Sheets.matches("N:\\выгрузка.csv", "выгрузка.csv"));
+    assert!(!Filter::Sheets.matches("N:\\письмо.docx", "письмо.docx"));
+    assert!(Filter::Docs.matches("N:\\отчёт.docx", "отчёт.docx"));
+    assert!(Filter::Docs.matches("N:\\readme.md", "readme.md"));
+    assert!(!Filter::Docs.matches("N:\\схема.pdf", "схема.pdf"));
 }
 
 #[test]
 fn dwg_filter_matches_cad_files() {
-    assert!(Filter::Dwg.matches("план.dwg"));
-    assert!(Filter::Dwg.matches("ПЛАН2.DXF"));
-    assert!(!Filter::Dwg.matches("план.pdf"));
-    assert!(!Filter::Dwg.matches("dwg.txt"));
-    assert!(!Filter::Dwg.matches("чертёж"));
+    assert!(Filter::Dwg.matches("N:\\план.dwg", "план.dwg"));
+    assert!(Filter::Dwg.matches("N:\\ПЛАН2.DXF", "ПЛАН2.DXF"));
+    assert!(!Filter::Dwg.matches("N:\\план.pdf", "план.pdf"));
+    assert!(!Filter::Dwg.matches("N:\\dwg.txt", "dwg.txt"));
+    assert!(!Filter::Dwg.matches("N:\\чертёж", "чертёж"));
+}
+
+#[test]
+fn outlook_filter_matches_pst_documents() {
+    assert!(Filter::Outlook.matches("pst://N:\\Mail\\mail.pst#2097156", "Engine notes"));
+    assert!(Filter::Outlook.matches("pst://N:\\Mail\\mail-2013.ost#42", "message"));
+    assert!(!Filter::Outlook.matches("N:\\Mail\\report.pdf", "report.pdf"));
+    assert!(!Filter::Outlook.matches("N:\\Mail\\mail.pst", "mail.pst"));
+    assert!(Filter::All.matches("pst://N:\\Mail\\mail.pst#1", "msg"));
 }
 
 #[test]

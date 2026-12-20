@@ -90,9 +90,16 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
-/// Ищет путь активного контейнера (zip/mbox), которому принадлежит внутренний
-/// документ `path!entry` / `path#N`. Возвращает самый длинный подходящий префикс.
+/// Ищет путь активного контейнера (zip/mbox/pst/ost), которому принадлежит
+/// внутренний документ `path!entry` / `path#N` / `pst://path#id`. Возвращает
+/// самый длинный подходящий префикс (для Outlook — путь к файлу на диске).
 fn container_prefix_of(path: &str, containers: &storage::ContainerMap) -> Option<String> {
+    if let Some(rest) = path.strip_prefix("pst://")
+        && let Some((file_path, _id)) = rest.rsplit_once('#')
+        && containers.contains_key(file_path)
+    {
+        return Some(file_path.to_string());
+    }
     let mut found: Option<String> = None;
     for (idx, ch) in path.char_indices() {
         if ch == '!' || ch == '#' {
@@ -364,7 +371,7 @@ pub fn index_folders_streaming_preserving(
                     // сдвигался только за полностью обработанный префикс;
                     // отмена проверяется между чанками.
                     progress.set_current(path);
-                    let result = indexer::stream_file(
+                    let result = indexer::stream_file_controlled(
                         path,
                         base_id + offset as u64,
                         skip,
@@ -372,6 +379,7 @@ pub fn index_folders_streaming_preserving(
                         containers_ref,
                         budget_ref,
                         Some(limiter_ref),
+                        Some(cancel),
                     );
                     progress.bump_done();
                     (path.clone(), result)

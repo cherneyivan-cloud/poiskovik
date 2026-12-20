@@ -1,17 +1,26 @@
 ﻿# Копирует заблокированные файлы через точку восстановления VSS (нужны права администратора).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/vss_copy.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/vss_copy.ps1 -OutDir "D:\tmp\outlook"
 #
-# Копирует образец PST и кэш Chrome в dist\vss\, затем удаляет теневую копию.
+# Копирует PST/OST Outlook и кэш Chrome во временный каталог (по умолчанию —
+# %TEMP%\poiskovik-vss), затем удаляет теневую копию. Выходной каталог можно
+# передать параметром -OutDir (относительный путь считается от корня проекта).
 param(
-    [string]$OutDir = "dist\vss",
+    [string]$OutDir = "",
     [string]$PstDir = "$env:LOCALAPPDATA\Microsoft\Outlook",
     [string]$CacheDir = "$env:LOCALAPPDATA\Google\Chrome\User Data\Default\Cache"
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$out = Join-Path $root $OutDir
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $out = Join-Path $env:TEMP "poiskovik-vss"
+} elseif ([System.IO.Path]::IsPathRooted($OutDir)) {
+    $out = $OutDir
+} else {
+    $out = Join-Path $root $OutDir
+}
 New-Item -ItemType Directory -Force $out | Out-Null
 
 Write-Host "== создание теневой копии C: =="
@@ -28,14 +37,19 @@ Write-Host "теневой том: $device"
 try {
     $shadowRoot = $device + "\"
 
-    # 1) PST (может быть занят Outlook).
-    Get-ChildItem -LiteralPath $PstDir -Filter *.pst -ErrorAction SilentlyContinue | ForEach-Object {
-        $rel = $_.FullName.Substring(3)  # без "C:\"
-        $src = $shadowRoot + $rel
-        $dst = Join-Path $out $_.Name
-        Copy-Item -LiteralPath $src -Destination $dst -Force
-        Write-Host ("PST: {0} -> {1} ({2} КБ)" -f $_.Name, $dst, [math]::Round((Get-Item $dst).Length / 1KB))
-    }
+    # 1) Хранилища Outlook: PST (личные папки) и OST (кэш Exchange/IMAP).
+    # Они могут быть заняты запущенным Outlook, поэтому читаем из теневой копии.
+    Get-ChildItem -LiteralPath $PstDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in @(".pst", ".ost") } |
+        ForEach-Object {
+            $rel = $_.FullName.Substring(3)  # без "C:\"
+            $src = $shadowRoot + $rel
+            if (-not (Test-Path -LiteralPath $src)) { return }
+            $dst = Join-Path $out $_.Name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            $kind = if ($_.Extension -ieq ".ost") { "OST" } else { "PST" }
+            Write-Host ("{0}: {1} -> {2} ({3} КБ)" -f $kind, $_.Name, $dst, [math]::Round((Get-Item $dst).Length / 1KB))
+        }
 
     # 2) Кэш Chrome (Cache_Data + index).
     if (Test-Path -LiteralPath $CacheDir) {

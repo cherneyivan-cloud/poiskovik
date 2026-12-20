@@ -320,6 +320,18 @@ fn main() -> std::process::ExitCode {
         poiskovik::indexer::parsers::parser_worker_loop();
         return std::process::ExitCode::SUCCESS;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--extract-outlook") {
+        let path = args
+            .get(pos + 1)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mtime = args
+            .get(pos + 2)
+            .and_then(|s| s.to_string_lossy().parse::<i64>().ok())
+            .unwrap_or(0);
+        poiskovik::indexer::pst::outlook_worker(&path, mtime);
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--extract-dwg") {
         let path = args.get(pos + 1).cloned().unwrap_or_default();
         // SAFETY: дочерний процесс однопоточный на этом этапе.

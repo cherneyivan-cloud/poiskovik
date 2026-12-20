@@ -177,6 +177,178 @@ fn category_from_xml(value: &str) -> Category {
     }
 }
 
+/// Почтовые заголовки из текстового представления документа (для старой схемы
+/// индекса без отдельных полей почты). Текст начинается с строк `from: …`,
+/// `to: …`, `cc: …`, `bcc: …`, `subject: …` (см. `mail_content`/PST-документы).
+#[derive(Debug, Default)]
+struct EmailHeaders {
+    from: String,
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+}
+
+impl EmailHeaders {
+    fn parse(content: &str) -> Self {
+        let mut out = Self::default();
+        for line in content.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                break;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            match key.as_str() {
+                "from" => append_header_value(&mut out.from, value),
+                "to" => append_header_value(&mut out.to, value),
+                "cc" => append_header_value(&mut out.cc, value),
+                "bcc" => append_header_value(&mut out.bcc, value),
+                "subject" => append_header_value(&mut out.subject, value),
+                // Служебные строки документов Outlook — не почтовые заголовки,
+                // но и не конец блока заголовков.
+                "folder" | "message-class" | "attachments" | "date" => {}
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn get(&self, field: &str) -> &str {
+        match field {
+            "from" => &self.from,
+            "to" => &self.to,
+            "cc" => &self.cc,
+            "bcc" => &self.bcc,
+            "subject" => &self.subject,
+            _ => "",
+        }
+    }
+
+    /// Совпадение как в прежнем движке: подстрока без учёта регистра.
+    fn contains(&self, field: &str, value: &str) -> bool {
+        let needle = value.trim().to_lowercase();
+        needle.is_empty() || self.get(field).to_lowercase().contains(&needle)
+    }
+}
+
+fn append_header_value(slot: &mut String, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    if !slot.is_empty() {
+        slot.push(' ');
+    }
+    slot.push_str(value);
+}
+
+/// Пост-фильтр для индексов старой схемы (без полей `email_*`): проверяет
+/// почтовые условия по заголовкам в тексте документа.
+#[derive(Clone)]
+enum EmailFilter {
+    Fields(Vec<(String, String)>),
+    Advanced(AdvExpr),
+}
+
+impl EmailFilter {
+    fn matches(&self, headers: &EmailHeaders) -> bool {
+        match self {
+            EmailFilter::Fields(fields) => fields
+                .iter()
+                .all(|(field, value)| headers.contains(field, value)),
+            EmailFilter::Advanced(expr) => eval_email_predicate(expr, headers).unwrap_or(true),
+        }
+    }
+}
+
+fn is_email_adv_field(field: AdvField) -> bool {
+    matches!(
+        field,
+        AdvField::From | AdvField::To | AdvField::Cc | AdvField::Bcc | AdvField::Subject
+    )
+}
+
+fn advanced_has_email_fields(expr: &AdvExpr) -> bool {
+    match expr {
+        AdvExpr::Field(field, _) => is_email_adv_field(*field),
+        AdvExpr::And(items) | AdvExpr::Or(items) => items.iter().any(advanced_has_email_fields),
+        AdvExpr::Not(inner) => advanced_has_email_fields(inner),
+        _ => false,
+    }
+}
+
+/// Вычисляет почтовую часть дерева расширенного запроса. `None` — условие не
+/// накладывает ограничений на почтовые заголовки (его уже проверил Tantivy).
+fn eval_email_predicate(expr: &AdvExpr, headers: &EmailHeaders) -> Option<bool> {
+    match expr {
+        AdvExpr::Field(field, value) => {
+            let name = match field {
+                AdvField::From => "from",
+                AdvField::To => "to",
+                AdvField::Cc => "cc",
+                AdvField::Bcc => "bcc",
+                AdvField::Subject => "subject",
+                _ => return None,
+            };
+            Some(headers.contains(name, value))
+        }
+        AdvExpr::And(items) => {
+            let mut constrained = false;
+            for item in items {
+                match eval_email_predicate(item, headers) {
+                    Some(false) => return Some(false),
+                    Some(true) => constrained = true,
+                    None => {}
+                }
+            }
+            constrained.then_some(true)
+        }
+        AdvExpr::Or(items) => {
+            let mut any_unconstrained = false;
+            let mut any_true = false;
+            for item in items {
+                match eval_email_predicate(item, headers) {
+                    Some(true) => any_true = true,
+                    Some(false) => {}
+                    None => any_unconstrained = true,
+                }
+            }
+            if any_true {
+                Some(true)
+            } else if any_unconstrained {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        AdvExpr::Not(inner) => eval_email_predicate(inner, headers).map(|matched| !matched),
+        _ => None,
+    }
+}
+
+/// Поля почтовых заголовков (появляются в новых индексах; в старом живом
+/// индексе их нет — тогда работает пост-фильтрация по заголовкам в тексте).
+#[derive(Clone, Copy)]
+struct EmailFields {
+    from: Field,
+    to: Field,
+    cc: Field,
+    bcc: Field,
+    subject: Field,
+}
+
+impl EmailFields {
+    fn by_name(self, name: &str) -> Option<Field> {
+        match name {
+            "from" => Some(self.from),
+            "to" => Some(self.to),
+            "cc" => Some(self.cc),
+            "bcc" => Some(self.bcc),
+            "subject" => Some(self.subject),
+            _ => None,
+        }
+    }
+}
+
 /// Поля индекса.
 #[derive(Clone, Copy)]
 struct Fields {
@@ -189,6 +361,7 @@ struct Fields {
     content_stored: bool,
     ext: Field,
     category: Field,
+    email: Option<EmailFields>,
     hash: Option<Field>,
     size: Field,
     mtime: Field,
@@ -257,7 +430,12 @@ fn build_schema_variant(tokenizer: &str, store_content: bool) -> (Schema, Fields
     let path = b.add_text_field("path", short.clone());
     let path_lc = b.add_text_field("path_lc", raw_nostore.clone());
     let name = b.add_text_field("name", short.clone());
-    let title = b.add_text_field("title", short);
+    let title = b.add_text_field("title", short.clone());
+    let email_from = b.add_text_field("email_from", short.clone());
+    let email_to = b.add_text_field("email_to", short.clone());
+    let email_cc = b.add_text_field("email_cc", short.clone());
+    let email_bcc = b.add_text_field("email_bcc", short.clone());
+    let email_subject = b.add_text_field("email_subject", short);
     let content = b.add_text_field("content", content_opts);
     let ext = b.add_text_field("ext", raw_nostore);
     let category = b.add_text_field("category", raw_store);
@@ -277,6 +455,13 @@ fn build_schema_variant(tokenizer: &str, store_content: bool) -> (Schema, Fields
             content_stored: store_content,
             ext,
             category,
+            email: Some(EmailFields {
+                from: email_from,
+                to: email_to,
+                cc: email_cc,
+                bcc: email_bcc,
+                subject: email_subject,
+            }),
             hash: Some(hash),
             size,
             mtime,
@@ -297,6 +482,7 @@ fn build_tantivy_document(
     hash: u64,
     size: u64,
     mtime: i64,
+    email: Option<&crate::core::EmailMeta>,
 ) -> TantivyDocument {
     let key = doc_key(path);
     let mut td = TantivyDocument::default();
@@ -312,6 +498,21 @@ fn build_tantivy_document(
     td.add_field_value(fields.content, tantivy::schema::OwnedValue::Str(content));
     td.add_text(fields.ext, ext_of(file_name));
     td.add_text(fields.category, category);
+    if let Some(ef) = fields.email
+        && let Some(email) = email
+    {
+        for (field, value) in [
+            (ef.from, &email.from),
+            (ef.to, &email.to),
+            (ef.cc, &email.cc),
+            (ef.bcc, &email.bcc),
+            (ef.subject, &email.subject),
+        ] {
+            if !value.trim().is_empty() {
+                td.add_text(field, value);
+            }
+        }
+    }
     if let Some(hash_field) = fields.hash {
         td.add_u64(hash_field, hash);
     }
@@ -569,6 +770,22 @@ impl Fields {
             schema.get_field_entry(content).field_type(),
             tantivy::schema::FieldType::Str(opts) if opts.is_stored()
         );
+        let email = match (
+            f("email_from"),
+            f("email_to"),
+            f("email_cc"),
+            f("email_bcc"),
+            f("email_subject"),
+        ) {
+            (Some(from), Some(to), Some(cc), Some(bcc), Some(subject)) => Some(EmailFields {
+                from,
+                to,
+                cc,
+                bcc,
+                subject,
+            }),
+            _ => None,
+        };
         Some(Self {
             key: f("key")?,
             path: f("path")?,
@@ -579,6 +796,7 @@ impl Fields {
             content_stored,
             ext: f("ext")?,
             category: f("category")?,
+            email,
             hash: schema.get_field("hash").ok(),
             size: f("size")?,
             mtime: f("mtime")?,
@@ -795,10 +1013,30 @@ impl TantivyEngine {
         let pq = parse_query(query);
         // Расширенный синтаксис (И/ИЛИ/НЕ, кавычки, операторы) — по настройке.
         let advanced = opts.advanced.then(|| crate::search::advanced::parse(query));
+        // Старая схема индекса (без полей email_*): почтовые фильтры проверяем
+        // пост-фильтрацией по заголовкам в тексте, а запрос дополняем грубым
+        // условием по content, чтобы нужные документы попали в TopDocs.
+        let email_filter = if self.fields.email.is_none() {
+            if let Some(expr) = &advanced {
+                advanced_has_email_fields(expr).then(|| EmailFilter::Advanced(expr.clone()))
+            } else if !pq.email_fields.is_empty() {
+                Some(EmailFilter::Fields(pq.email_fields.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let limit = opts.limit.max(1);
         // Небольшой запас: после схлопывания копий/версий должно остаться limit строк,
         // но 4x заставляло декодировать сотни лишних больших документов с их текстом.
-        let over_fetch = limit + limit / 4 + 10;
+        // Для fallback-пост-фильтра почты берём запас побольше (ложные совпадения
+        // по слову в теле отсеиваются уже после декодирования).
+        let over_fetch = if email_filter.is_some() {
+            limit.saturating_mul(50).clamp(1000, 20_000)
+        } else {
+            limit + limit / 4 + 10
+        };
         let collector = (TopDocs::with_limit(over_fetch), Count);
         let exact = match &advanced {
             Some(expr) => self.build_advanced(expr, false),
@@ -810,7 +1048,7 @@ impl TantivyEngine {
         // повторяем запрос с префиксным раскрытием (дороже, поэтому только fallback).
         let has_positive = match &advanced {
             Some(expr) => !expr.is_empty(),
-            None => pq.has_positive(),
+            None => pq.has_positive() || !pq.email_fields.is_empty(),
         };
         if result.1 == 0 && has_positive {
             let prefixed = match &advanced {
@@ -831,75 +1069,88 @@ impl TantivyEngine {
         let fields = self.fields;
         let dups = self.dups();
         let content_store = (!fields.content_stored).then(|| self.content_store());
-        let raw: Vec<(SearchHit, u64)> = top
+        let email_filter_ref = email_filter.as_ref();
+        let raw: Vec<Option<(SearchHit, u64)>> = top
             .into_par_iter()
-            .map(|(score, addr)| -> Result<(SearchHit, u64), TantivyError> {
-                let doc: TantivyDocument = searcher.doc(addr)?;
-                let get = |f: Field| {
-                    doc.get_first(f)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                let path = get(fields.path);
-                let name = get(fields.name);
-                let title = get(fields.title);
-                let category = category_from_xml(&get(fields.category));
-                let mut content = get(fields.content);
-                let hash = fields
-                    .hash
-                    .and_then(|f| doc.get_first(f))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                // V5: content не stored в Tantivy — берём из внешнего стора по hash.
-                if let Some(store) = content_store {
-                    content = store.get(hash).unwrap_or_default();
-                } else if content.is_empty()
-                    && hash != 0
-                    && let Some(group) = dups.get(&hash)
-                    && group.len() >= 2
-                    && let Some(canonical) = group.first()
-                    && let Some(canon_content) =
-                        fetch_stored_content_from_searcher(&searcher, &fields, canonical)
-                {
-                    // Metadata-only копия V3 в stored-индексе: content лежит
-                    // в каноническом документе группы.
-                    content = canon_content;
-                }
-                let size = doc
-                    .get_first(fields.size)
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let mtime = doc
-                    .get_first(fields.mtime)
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let (snippet_plain, snippet_highlight) = make_snippet(&content, &highlight);
-                Ok((
-                    SearchHit {
-                        id: u64::from(addr.doc_id),
-                        path,
-                        file_name: name.clone(),
-                        title: if title.is_empty() { name } else { title },
-                        category,
-                        mtime_ms: mtime,
-                        size,
-                        score: f64::from(score),
-                        snippet: snippet_plain.clone(),
-                        copies: 1,
-                        duplicate_paths: Vec::new(),
-                        versions: 1,
-                        version_paths: Vec::new(),
-                        thread: 1,
-                        thread_paths: Vec::new(),
-                        snippet_plain,
-                        snippet_highlight,
-                    },
-                    hash,
-                ))
-            })
+            .map(
+                |(score, addr)| -> Result<Option<(SearchHit, u64)>, TantivyError> {
+                    let doc: TantivyDocument = searcher.doc(addr)?;
+                    let get = |f: Field| {
+                        doc.get_first(f)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    let path = get(fields.path);
+                    let name = get(fields.name);
+                    let title = get(fields.title);
+                    let category = category_from_xml(&get(fields.category));
+                    let mut content = get(fields.content);
+                    let hash = fields
+                        .hash
+                        .and_then(|f| doc.get_first(f))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    // V5: content не stored в Tantivy — берём из внешнего стора по hash.
+                    if let Some(store) = content_store {
+                        content = store.get(hash).unwrap_or_default();
+                    } else if content.is_empty()
+                        && hash != 0
+                        && let Some(group) = dups.get(&hash)
+                        && group.len() >= 2
+                        && let Some(canonical) = group.first()
+                        && let Some(canon_content) =
+                            fetch_stored_content_from_searcher(&searcher, &fields, canonical)
+                    {
+                        // Metadata-only копия V3 в stored-индексе: content лежит
+                        // в каноническом документе группы.
+                        content = canon_content;
+                    }
+                    if let Some(filter) = email_filter_ref
+                        && !filter.matches(&EmailHeaders::parse(&content))
+                    {
+                        return Ok(None);
+                    }
+                    let size = doc
+                        .get_first(fields.size)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let mtime = doc
+                        .get_first(fields.mtime)
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let (snippet_plain, snippet_highlight) = make_snippet(&content, &highlight);
+                    Ok(Some((
+                        SearchHit {
+                            id: u64::from(addr.doc_id),
+                            path,
+                            file_name: name.clone(),
+                            title: if title.is_empty() { name } else { title },
+                            category,
+                            mtime_ms: mtime,
+                            size,
+                            score: f64::from(score),
+                            snippet: snippet_plain.clone(),
+                            copies: 1,
+                            duplicate_paths: Vec::new(),
+                            versions: 1,
+                            version_paths: Vec::new(),
+                            thread: 1,
+                            thread_paths: Vec::new(),
+                            snippet_plain,
+                            snippet_highlight,
+                        },
+                        hash,
+                    )))
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
-        let mut raw = raw;
+        let mut raw: Vec<(SearchHit, u64)> = raw.into_iter().flatten().collect();
+        let total = if email_filter.is_some() {
+            raw.len()
+        } else {
+            total
+        };
         // Одинаковые по баллу результаты (в частности, копии одного файла)
         // упорядочиваем по пути: представителем группы всегда становится
         // лексикографически минимальный путь (канонический документ V3), а
@@ -1125,6 +1376,16 @@ impl TantivyEngine {
             };
             clauses.push((Occur::MustNot, clause));
         }
+        for (field, value) in &pq.email_fields {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let query = match self.fields.email.and_then(|ef| ef.by_name(field)) {
+                Some(target) => self.email_field_query(target, value, prefix),
+                None => self.email_content_query(value, prefix),
+            };
+            clauses.push((Occur::Must, query));
+        }
         if let Some(ft) = &pq.filetype {
             let t = Term::from_field_text(self.fields.ext, ft);
             clauses.push((
@@ -1276,6 +1537,33 @@ impl TantivyEngine {
         }
     }
 
+    /// Все слова значения обязательны в конкретном поле почтового заголовка.
+    fn email_field_query(&self, field: Field, value: &str, prefix: bool) -> Box<dyn Query> {
+        let terms = stem_words(&[value.to_string()]);
+        if terms.is_empty() {
+            return Box::new(EmptyQuery);
+        }
+        let clauses: Vec<(Occur, Box<dyn Query>)> = terms
+            .iter()
+            .map(|term| (Occur::Must, self.term_query(field, term, prefix)))
+            .collect();
+        if clauses.len() == 1 {
+            clauses
+                .into_iter()
+                .next()
+                .map(|(_, q)| q)
+                .unwrap_or_else(|| Box::new(EmptyQuery))
+        } else {
+            Box::new(BooleanQuery::new(clauses))
+        }
+    }
+
+    /// Грубый предфильтр по `content` для индекса старой схемы (без email_*):
+    /// все слова значения должны встретиться в тексте документа.
+    fn email_content_query(&self, value: &str, prefix: bool) -> Box<dyn Query> {
+        self.email_field_query(self.fields.content, value, prefix)
+    }
+
     /// Фраза по содержимому; `slop > 0` — для `AROUND(N)`.
     fn content_phrase(&self, terms: &[String], slop: u32) -> Box<dyn Query> {
         match terms.len() {
@@ -1318,6 +1606,20 @@ impl TantivyEngine {
             }
             // `site:` — для локальных файлов не применим.
             AdvField::Site => return Box::new(EmptyQuery),
+            AdvField::From | AdvField::To | AdvField::Cc | AdvField::Bcc | AdvField::Subject => {
+                let name = match field {
+                    AdvField::From => "from",
+                    AdvField::To => "to",
+                    AdvField::Cc => "cc",
+                    AdvField::Bcc => "bcc",
+                    AdvField::Subject => "subject",
+                    _ => return Box::new(EmptyQuery),
+                };
+                return match self.fields.email.and_then(|ef| ef.by_name(name)) {
+                    Some(target) => self.email_field_query(target, value, prefix),
+                    None => self.email_content_query(value, prefix),
+                };
+            }
             AdvField::Name => self.fields.name,
             AdvField::Path => self.fields.path,
             AdvField::Content => self.fields.content,
@@ -1522,6 +1824,7 @@ pub fn update(dir: &Path, docs: &[Document], reset: bool) -> Result<(), String> 
             hash,
             doc.size,
             doc.mtime_ms,
+            doc.email.as_deref(),
         );
         writer.add_document(td).map_err(|e| e.to_string())?;
     }
@@ -1636,6 +1939,7 @@ impl StreamWriter {
             hash,
             doc.size,
             doc.mtime_ms,
+            doc.email.as_deref(),
         );
         self.writer.add_document(td).map_err(|e| e.to_string())?;
         Ok(())
@@ -2062,6 +2366,7 @@ fn rebuild_index(
                 hash,
                 size,
                 mtime,
+                None,
             );
             writer
                 .add_document(td)
@@ -2907,6 +3212,7 @@ mod tests {
                     dup_hash,
                     64,
                     77,
+                    None,
                 );
                 writer.add_document(td).unwrap();
             }
@@ -2986,5 +3292,189 @@ mod tests {
             "сниппет копии берётся из канонического документа"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Старый живой индекс V5: в схеме нет полей `email_*`. Почтовые фильтры
+    /// должны работать через пост-фильтрацию по заголовкам в тексте и не
+    /// требовать пересоздания индекса.
+    #[test]
+    fn legacy_schema_without_email_fields_filters_mail_by_post_filter() {
+        let dir = std::env::temp_dir().join(format!(
+            "poiskovik_tantivy_legacy_mail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = index_path(&dir);
+        std::fs::create_dir_all(&path).unwrap();
+
+        // Схема без email_* (как у индексов, созданных до 0.2.57).
+        let short = TextOptions::default()
+            .set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(TOKENIZER)
+                    .set_index_option(IndexRecordOption::WithFreqs),
+            )
+            .set_stored();
+        let raw_nostore = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("raw")
+                .set_index_option(IndexRecordOption::Basic)
+                .set_fieldnorms(false),
+        );
+        let raw_store = TextOptions::default()
+            .set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("raw")
+                    .set_index_option(IndexRecordOption::Basic)
+                    .set_fieldnorms(false),
+            )
+            .set_stored();
+        let content_opts = TextOptions::default()
+            .set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(TOKENIZER)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            )
+            .set_stored();
+        let mut b = Schema::builder();
+        let key = b.add_text_field("key", raw_nostore.clone());
+        let path_field = b.add_text_field("path", short.clone());
+        let path_lc = b.add_text_field("path_lc", raw_nostore.clone());
+        let name = b.add_text_field("name", short.clone());
+        let title = b.add_text_field("title", short);
+        let content = b.add_text_field("content", content_opts);
+        let ext = b.add_text_field("ext", raw_nostore);
+        let category = b.add_text_field("category", raw_store);
+        let hash = b.add_u64_field("hash", tantivy::schema::FAST | tantivy::schema::STORED);
+        let size = b.add_u64_field("size", tantivy::schema::FAST | tantivy::schema::STORED);
+        let mtime = b.add_i64_field("mtime", tantivy::schema::FAST | tantivy::schema::STORED);
+        let schema = b.build();
+        let index = Index::builder()
+            .schema(schema)
+            .settings(DocstoreConfig::v4_default().to_settings())
+            .create_in_dir(&path)
+            .unwrap();
+        register_tokenizer(&index);
+        let fields = Fields::from_schema(&index.schema()).unwrap();
+        assert!(fields.email.is_none(), "схема старая, без email_*");
+        let mail = Document {
+            id: 0,
+            path: "pst://C:\\mail.pst#1".into(),
+            file_name: "Engine notes".into(),
+            category: Category::Email,
+            size: 10,
+            mtime_ms: 1,
+            title: Some("Engine notes".into()),
+            content: "from: Ada Lovelace <ada@example.com>\nto: Grace <grace@example.com>\nsubject: Engine notes\nbody zebra legacy".into(),
+            email: Some(Box::new(crate::core::EmailMeta {
+                from: "Ada Lovelace <ada@example.com>".into(),
+                to: "Grace <grace@example.com>".into(),
+                cc: String::new(),
+                bcc: String::new(),
+                subject: "Engine notes".into(),
+            })),
+        };
+        let not_mail = Document {
+            id: 0,
+            path: "C:\\notes.txt".into(),
+            file_name: "notes.txt".into(),
+            category: Category::Text,
+            size: 10,
+            mtime_ms: 1,
+            title: None,
+            content: "body says mention from: ada in prose".into(),
+            email: None,
+        };
+        let mut writer: tantivy::IndexWriter =
+            index.writer_with_num_threads(1, 32 * 1024 * 1024).unwrap();
+        for doc in [&mail, &not_mail] {
+            let h = document_hash(doc);
+            let td = build_tantivy_document(
+                &fields,
+                &doc.path,
+                &doc.file_name,
+                doc.title.as_deref().unwrap_or(""),
+                doc.content.clone(),
+                doc.category.as_xml_str(),
+                h,
+                doc.size,
+                doc.mtime_ms,
+                doc.email.as_deref(),
+            );
+            writer.add_document(td).unwrap();
+        }
+        writer.commit().unwrap();
+        drop(writer);
+        // Пусть writer отпустит lock, затем откроем через движок.
+        let _ = (
+            key, path_field, path_lc, name, title, content, ext, category, hash, size, mtime,
+        );
+
+        let engine = TantivyEngine::open(&dir).expect("старый индекс открылся");
+        for advanced in [false, true] {
+            let hits = engine.search(
+                "from:ada",
+                &SearchOptions {
+                    limit: 10,
+                    advanced,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                hits.len(),
+                1,
+                "from:ada в старом индексе (advanced={advanced}): {hits:?}"
+            );
+            assert_eq!(hits[0].path, mail.path);
+            assert!(
+                engine
+                    .search(
+                        "from:nobody",
+                        &SearchOptions {
+                            limit: 10,
+                            advanced,
+                            ..Default::default()
+                        }
+                    )
+                    .is_empty()
+            );
+            let hits = engine.search(
+                "subject:Engine",
+                &SearchOptions {
+                    limit: 10,
+                    advanced,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].path, mail.path);
+            let hits = engine.search(
+                "to:grace",
+                &SearchOptions {
+                    limit: 10,
+                    advanced,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(hits.len(), 1);
+        }
+        assert_eq!(
+            engine
+                .search(
+                    "zebra legacy",
+                    &SearchOptions {
+                        limit: 10,
+                        ..Default::default()
+                    }
+                )
+                .len(),
+            1,
+            "основной поиск по тексту продолжает работать"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

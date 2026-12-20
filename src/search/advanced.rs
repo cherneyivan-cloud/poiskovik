@@ -31,6 +31,12 @@ pub enum Field {
     Category,
     /// Сайт (`site:`) — для локальных файлов не применим.
     Site,
+    /// Поля почты (`from:`, `to:`, `cc:`, `bcc:`, `subject:`).
+    From,
+    To,
+    Cc,
+    Bcc,
+    Subject,
 }
 
 /// Узел разобранного запроса.
@@ -146,7 +152,12 @@ fn classify_word(raw: &str) -> Token {
         "in" | "under" => Token::Under(value),
         // Локальный аналог: ищем слово как обычный текст.
         "define" | "cache" | "related" => Token::Word(value),
-        "machine" | "subject" | "from" | "to" | "cc" | "bcc" => Token::Nothing,
+        "machine" => Token::Nothing,
+        "from" => Token::Op(Field::From, value),
+        "to" => Token::Op(Field::To, value),
+        "cc" => Token::Op(Field::Cc, value),
+        "bcc" => Token::Op(Field::Bcc, value),
+        "subject" => Token::Op(Field::Subject, value),
         _ => Token::Word(raw.to_string()),
     }
 }
@@ -492,6 +503,14 @@ mod tests {
         assert_eq!(parse("under:\"C:\\work\""), Expr::Under("C:\\work".into()));
         assert_eq!(parse("machine:HOME-PC смета"), Expr::Term("смета".into()));
         assert_eq!(parse("define:алгоритм"), Expr::Term("алгоритм".into()));
+        assert_eq!(
+            parse("from:ada subject:dinner cc:grace"),
+            Expr::And(vec![
+                Expr::Field(Field::From, "ada".into()),
+                Expr::Field(Field::Subject, "dinner".into()),
+                Expr::Field(Field::Cc, "grace".into()),
+            ])
+        );
     }
 
     #[test]

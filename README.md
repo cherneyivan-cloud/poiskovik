@@ -225,7 +225,17 @@ poiskovik-cli cache --dir "C:\...\Cache_Data" --import  # конкретный �
 poiskovik pst "C:\Users\me\Documents\Outlook.pst" --import
 # Файл занят Outlook? Можно взять копию через теневой снимок (нужен админ):
 #   powershell -ExecutionPolicy Bypass -File scripts/vss_copy.ps1
-#   poiskovik pst "dist\vss\Outlook.pst" --import
+#   (PST и OST копируются в %TEMP%\poiskovik-vss; каталог задаётся -OutDir)
+#   poiskovik pst "%TEMP%\poiskovik-vss\Outlook.pst" --import
+
+# Поиск по Outlook PST/OST в тестовом режиме (индексация элементов отдельными
+# документами; по умолчанию *.pst и *.ost пропускаются):
+#   $env:GDESKTOP_OUTLOOK = "1"
+#   poiskovik-cli --index-dir "%LOCALAPPDATA%\poiskovik\test-outlook" index "C:\...\папка с pst"
+#   poiskovik-cli --index-dir "%LOCALAPPDATA%\poiskovik\test-outlook" search "from:ada"
+# В GUI в тестовом режиме появляется отдельная кнопка-фильтр «Outlook».
+# Ограничения: вложения индексируются только именами, BCC не разбирается,
+# RTF-only тело и пароли PST не поддерживаются.
 
 # Почта Thunderbird: gloda-база или mbox-папки профиля
 poiskovik-cli tb --import                                  # gloda (если есть), иначе профиль
@@ -251,7 +261,7 @@ poiskovik-cli search "gadmarc" --root tests/corpus
 | `under:dir` | каталог + подкаталоги | `under:C:\work report` |
 | `in:dir` | только каталог | `in:C:\recipes pasta` |
 | `site:domain` | веб-источники (импортированная история, HTML) | `site:example.com` |
-| `subject:`,`from:`,`to:`,`cc:`,`bcc:` | поля письма (`.eml`/`.mbox`) | `from:david` |
+| `subject:`,`from:`,`to:`,`cc:`,`bcc:` | поля письма (`.eml`/`.mbox`/`.msg`/Outlook) | `from:david` |
 
 Несколько слов без операторов = **AND** (все обязательны), как в оригинале.
 
