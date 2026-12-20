@@ -4,6 +4,200 @@ use eframe::egui;
 
 use super::theme::*;
 
+/// Активирован ли сфокусированный виджет с клавиатуры (Enter/Пробел).
+pub(super) fn key_activated(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    resp.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
+}
+
+/// Кнопка «⋯» у результата: три точки, фокус с клавиатуры (Tab + Enter/Пробел).
+pub(super) fn more_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 28.0), egui::Sense::click());
+    if resp.hovered() || active {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(6.0), c_hover());
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(6.0),
+            egui::Stroke::new(1.0_f32, c_accent()),
+        );
+    }
+    let c = rect.center();
+    let color = if active { c_accent_text() } else { c_muted() };
+    for dx in [-4.5_f32, 0.0, 4.5] {
+        ui.painter()
+            .circle_filled(egui::pos2(c.x + dx, c.y), 1.35, color);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Переключатель-«свитч» в стиле макета. Возвращает `true`, если значение изменилось.
+pub(super) fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
+    let old = *value;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 22.0), egui::Sense::click());
+    let track = if old {
+        c_accent()
+    } else if is_dark() {
+        egui::Color32::from_rgb(71, 85, 105)
+    } else {
+        egui::Color32::from_rgb(203, 213, 225)
+    };
+    ui.painter()
+        .rect_filled(rect, egui::Rounding::same(11.0), track);
+    let knob_r = 8.0_f32;
+    let knob_x = if old {
+        rect.right() - knob_r - 3.0
+    } else {
+        rect.left() + knob_r + 3.0
+    };
+    ui.painter().circle_filled(
+        egui::pos2(knob_x, rect.center().y),
+        knob_r,
+        egui::Color32::WHITE,
+    );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::Rounding::same(13.0),
+            egui::Stroke::new(1.0_f32, c_accent()),
+        );
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() || key_activated(ui, &resp) {
+        *value = !old;
+    }
+    *value != old
+}
+
+/// Кнопка в стиле макета: основная (синяя) или белая с тонкой обводкой.
+pub(super) fn outline_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.5), c_text());
+    let w = galley.size().x + 24.0;
+    let h = 32.0_f32;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), sense);
+    let (fill, border, color) = if !enabled {
+        (c_window(), c_border(), c_muted())
+    } else if primary {
+        let fill = if resp.hovered() {
+            egui::Color32::from_rgb(17, 92, 168)
+        } else {
+            c_accent()
+        };
+        (fill, fill, egui::Color32::WHITE)
+    } else if resp.hovered() {
+        (c_hover(), c_search_border(), c_text())
+    } else {
+        (c_window(), c_border(), c_text())
+    };
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(6.0),
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+    );
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            egui::Rounding::same(7.0),
+            egui::Stroke::new(1.0_f32, c_accent()),
+        );
+    }
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.5), color);
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Пункт левой навигации настроек.
+pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(6.0), c_chip_active_bg());
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(6.0), c_hover());
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(6.0),
+            egui::Stroke::new(1.0_f32, c_accent()),
+        );
+    }
+    let color = if active { c_accent_text() } else { c_text() };
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Текстовая ссылка-кнопка (например, «Подробнее» / «Сбросить»).
+pub(super) fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(12.5),
+        c_accent_text(),
+    );
+    let size = egui::vec2(galley.size().x + 4.0, galley.size().y + 4.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let color = if resp.hovered() {
+        c_accent()
+    } else {
+        c_accent_text()
+    };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.5), color);
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    if resp.hovered() {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 1.0,
+            egui::Stroke::new(1.0_f32, color),
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Рисует иконку лупы (в системном шрифте нет эмодзи-глифа).
 pub(super) fn draw_magnifier_at(
     painter: &egui::Painter,
@@ -237,30 +431,6 @@ pub(super) fn draw_gear_at(p: &egui::Painter, c: egui::Pos2) {
             ],
             stroke,
         );
-    }
-}
-
-/// Солнце (светлая тема) или месяц (тёмная).
-pub(super) fn draw_theme_at(p: &egui::Painter, c: egui::Pos2, dark: bool) {
-    let color = c_muted();
-    let stroke = egui::Stroke::new(1.2_f32, color);
-    if dark {
-        // Месяц: дуга + смещённая дуга внутри.
-        p.circle_stroke(c, 5.6, stroke);
-        p.circle_filled(c + egui::vec2(2.4, -1.6), 4.4, c_window());
-    } else {
-        p.circle_stroke(c, 3.4, stroke);
-        for i in 0..8 {
-            let a = std::f32::consts::TAU * i as f32 / 8.0;
-            let (s, co) = a.sin_cos();
-            p.line_segment(
-                [
-                    egui::pos2(c.x + 5.2 * co, c.y + 5.2 * s),
-                    egui::pos2(c.x + 7.0 * co, c.y + 7.0 * s),
-                ],
-                stroke,
-            );
-        }
     }
 }
 

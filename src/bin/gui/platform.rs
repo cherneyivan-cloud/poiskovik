@@ -160,13 +160,51 @@ pub(super) fn ensure_server_detached() -> Option<u16> {
     None
 }
 
-pub(super) fn open_path(path: &str) {
+/// Проверяет, что путь ещё существует и доступен; иначе — понятная ошибка
+/// для пользователя (файл удалён, диск отключён, нет прав).
+fn existing_path(path: &str) -> Result<&std::path::Path, String> {
+    let p = std::path::Path::new(path);
+    match std::fs::metadata(p) {
+        Ok(_) => Ok(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("файл не найден: {path}"))
+        }
+        Err(e) => Err(format!("файл недоступен: {path} ({e})")),
+    }
+}
+
+/// Открывает файл (или папку) программой по умолчанию.
+pub(super) fn open_path(path: &str) -> Result<(), String> {
+    let p = existing_path(path)?;
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    {
+        let s = p.to_string_lossy();
+        if shell_verb("open", &s) {
+            Ok(())
+        } else {
+            Err(format!(
+                "не удалось открыть {path}: нет связанной программы или файл заблокирован"
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        match std::process::Command::new(opener)
+            .arg(p)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("не удалось открыть {path}: {e}")),
+        }
+    }
 }
 
 /// Глагол оболочки Windows (`openas` — «Открыть с помощью», `properties` — свойства).
@@ -191,46 +229,306 @@ pub(super) fn shell_verb(verb: &str, target: &str) -> bool {
 }
 
 /// «Открыть с помощью…» — системный диалог выбора программы.
-pub(super) fn open_with(path: &str) {
+pub(super) fn open_with(path: &str) -> Result<(), String> {
+    let p = existing_path(path)?;
     #[cfg(windows)]
     {
-        if !shell_verb("openas", path) {
-            shell_verb("open", path);
+        let s = p.to_string_lossy();
+        if shell_verb("openas", &s) || shell_verb("open", &s) {
+            Ok(())
+        } else {
+            Err(format!(
+                "не удалось открыть диалог «Открыть с помощью» для {path}"
+            ))
         }
     }
     #[cfg(not(windows))]
-    open_path(path);
+    {
+        let _ = p;
+        open_path(path)
+    }
 }
 
 /// «Свойства» — системное окно свойств файла.
-pub(super) fn show_properties(path: &str) {
+pub(super) fn show_properties(path: &str) -> Result<(), String> {
+    let p = existing_path(path)?;
     #[cfg(windows)]
     {
-        let _ = shell_verb("properties", path);
+        let s = p.to_string_lossy();
+        if shell_verb("properties", &s) {
+            Ok(())
+        } else {
+            Err(format!("не удалось открыть свойства файла {path}"))
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = p;
+        Err("просмотр свойств файла доступен только в Windows".to_string())
     }
 }
 
-/// «Показать в папке» — Проводник с выделенным файлом.
-pub(super) fn reveal_in_folder(path: &str) {
+/// «Открыть каталог» — Проводник с выделенным файлом (где платформа умеет),
+/// иначе просто открывает содержащую файл папку.
+pub(super) fn reveal_in_folder(path: &str) -> Result<(), String> {
+    let p = existing_path(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // Важно передать ровно `/select,"путь"`: при обычном arg() Command ставит
         // кавычки вокруг всего аргумента и Проводник открывает «Документы».
-        let _ = std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{path}\""))
-            .spawn();
+        let target = p.to_string_lossy();
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{target}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("не удалось открыть каталог для {path}: {e}"))
     }
     #[cfg(not(windows))]
     {
-        if let Some(dir) = std::path::Path::new(path).parent() {
-            open_path(&dir.to_string_lossy());
-        }
+        let dir = p
+            .parent()
+            .ok_or_else(|| format!("не удалось определить каталог файла {path}"))?;
+        open_path(&dir.to_string_lossy())
     }
+}
+
+/// Копирует текст в системный буфер обмена (Windows — Win32 CF_UNICODETEXT).
+pub(super) fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        clipboard::copy_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("копирование в системный буфер обмена недоступно на этой платформе".to_string())
+    }
+}
+
+/// Копирует сам файл в системный буфер обмена в формате CF_HDROP, чтобы его
+/// можно было вставить в проводнике в другую папку (не путать с текстом пути).
+pub(super) fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
+    let p = existing_path(path)?;
+    let meta = std::fs::metadata(p).map_err(|e| format!("файл недоступен: {path} ({e})"))?;
+    if !meta.is_file() {
+        return Err(format!("это не файл, копирование файла невозможно: {path}"));
+    }
+    #[cfg(windows)]
+    {
+        clipboard::copy_file(p)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err(
+            "копирование файла в системный буфер обмена поддерживается только в Windows"
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(windows)]
+mod clipboard {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+
+    #[repr(C)]
+    struct DropFilesHeader {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    fn open() -> Result<(), String> {
+        for _ in 0..20 {
+            // SAFETY: OpenClipboard с null HWND — штатный способ открыть общий буфер.
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Err("буфер обмена занят другим приложением".to_string())
+    }
+
+    /// Выделяет GMEM_MOVEABLE и передаёт его буферу обмена во владение.
+    fn set_owned(format: u32, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Err("пустые данные для буфера обмена".to_string());
+        }
+        // SAFETY: GlobalAlloc/GlobalLock/SetClipboardData — стандартный Win32-путь.
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if handle.is_null() {
+                return Err("не удалось выделить память для буфера обмена".to_string());
+            }
+            let ptr = GlobalLock(handle) as *mut u8;
+            if ptr.is_null() {
+                GlobalFree(handle);
+                return Err("не удалось подготовить данные для буфера обмена".to_string());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(handle);
+            if SetClipboardData(format, handle).is_null() {
+                GlobalFree(handle);
+                return Err("не удалось поместить данные в буфер обмена".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn with_open_clipboard<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        open()?;
+        let result = (|| {
+            // SAFETY: буфер открыт этим потоком; EmptyClipboard штатно очищает его.
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("не удалось очистить буфер обмена".to_string());
+            }
+            action()
+        })();
+        // SAFETY: парный CloseClipboard после успешного OpenClipboard.
+        unsafe { CloseClipboard() };
+        result
+    }
+
+    pub(super) fn copy_text(text: &str) -> Result<(), String> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: байты живут до конца вызова; выравнивание для &[u8] не нужно.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr() as *const u8, std::mem::size_of_val(&wide[..]))
+        };
+        with_open_clipboard(|| set_owned(CF_UNICODETEXT as u32, bytes))
+    }
+
+    pub(super) fn copy_file(path: &Path) -> Result<(), String> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("файл недоступен: {} ({e})", path.display()))?;
+        let display = canonical.to_string_lossy();
+        // Убираем verbatim-префикс `\\?\`, чтобы Проводник понимал путь при вставке.
+        let normalized = if let Some(rest) = display.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = display.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            display.into_owned()
+        };
+        let wide: Vec<u16> = normalized.encode_utf16().collect();
+        let header_size = std::mem::size_of::<DropFilesHeader>();
+        let mut bytes = Vec::with_capacity(header_size + (wide.len() + 2) * 2);
+        let header = DropFilesHeader {
+            p_files: header_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        // SAFETY: читаем байты обычной POD-структуры без padding-сюрпризов (5×4 байта).
+        bytes.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(&header as *const DropFilesHeader as *const u8, header_size)
+        });
+        for unit in &wide {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        // Список путей: двойной NUL-терминатор в UTF-16LE.
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+
+        let format_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+        // SAFETY: строка NUL-терминирована; возвращает 0 при ошибке.
+        let drop_effect_format = unsafe { RegisterClipboardFormatW(format_name.as_ptr()) };
+        with_open_clipboard(|| {
+            set_owned(CF_HDROP as u32, &bytes)?;
+            if drop_effect_format != 0 {
+                // DROPEFFECT_COPY = 1: Проводник вставит копию файла, а не ссылку.
+                let effect: u32 = 1;
+                set_owned(drop_effect_format, &effect.to_le_bytes())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Чтение текста из буфера обмена (только для тестов).
+    #[cfg(test)]
+    pub(super) fn read_text() -> Option<String> {
+        use windows_sys::Win32::System::DataExchange::GetClipboardData;
+        open().ok()?;
+        let mut result = None;
+        // SAFETY: буфер открыт; GetClipboardData возвращает HANDLE, читаем до NUL.
+        unsafe {
+            let handle = GetClipboardData(CF_UNICODETEXT as u32);
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 1_000_000 {
+                        len += 1;
+                    }
+                    result = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                        ptr, len,
+                    )));
+                    GlobalUnlock(handle);
+                }
+            }
+            CloseClipboard();
+        }
+        result
+    }
+
+    /// Чтение CF_HDROP из буфера обмена (только для тестов).
+    #[cfg(test)]
+    pub(super) fn read_files() -> Vec<String> {
+        use windows_sys::Win32::System::DataExchange::GetClipboardData;
+        use windows_sys::Win32::UI::Shell::DragQueryFileW;
+        let Ok(()) = open() else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        // SAFETY: буфер открыт; DragQueryFileW читает HDROP, пока буфер открыт.
+        unsafe {
+            let handle = GetClipboardData(CF_HDROP as u32);
+            if !handle.is_null() {
+                let hdrop = handle;
+                let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len + 1];
+                    let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                    if got > 0 {
+                        files.push(String::from_utf16_lossy(&buf[..got]));
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+        files
+    }
+}
+
+/// Текст из буфера обмена (для автотестов GUI, Windows).
+#[cfg(all(windows, test))]
+pub(super) fn clipboard_text_for_test() -> Option<String> {
+    clipboard::read_text()
+}
+
+/// Пути файлов CF_HDROP из буфера обмена (для автотестов GUI, Windows).
+#[cfg(all(windows, test))]
+pub(super) fn clipboard_files_for_test() -> Vec<String> {
+    clipboard::read_files()
 }
 
 /// Синхронизирует автозапуск при старте установленной/портативной копии.

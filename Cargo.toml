@@ -1,6 +1,6 @@
 [package]
 name = "poiskovik"
-version = "0.2.54"
+version = "0.2.55"
 edition = "2024"
 description = "Rust-аналог Google Desktop Search: локальный поиск по файлам диска (CLI + трей)"
 license = "MIT"
@@ -67,6 +67,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_Networking_WinHttp",
     "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",

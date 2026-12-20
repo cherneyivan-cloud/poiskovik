@@ -899,6 +899,17 @@ impl TantivyEngine {
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut raw = raw;
+        // Одинаковые по баллу результаты (в частности, копии одного файла)
+        // упорядочиваем по пути: представителем группы всегда становится
+        // лексикографически минимальный путь (канонический документ V3), а
+        // выдача не зависит от порядка сегментов/сжатия docstore.
+        raw.sort_by(|a, b| {
+            b.0.score
+                .partial_cmp(&a.0.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.path.cmp(&b.0.path))
+        });
         let mut hits = self.group_hits(raw, opts, limit);
         if opts.ranking == crate::search::Ranking::Recency {
             hits.sort_by_key(|h| std::cmp::Reverse(h.mtime_ms));

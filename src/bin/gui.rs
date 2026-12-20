@@ -98,6 +98,134 @@ enum Job {
     UpdateAvailable(UpdateInfo),
     /// Фоновое скачивание и подготовка обновления завершены.
     UpdateDownloaded(Result<std::path::PathBuf, String>),
+    /// Фоновое удаление документов папки из индекса завершено.
+    FolderPurged {
+        root: String,
+        result: Result<usize, String>,
+    },
+}
+
+/// Действие над результатом поиска (меню «⋯», контекстное меню, кнопки строки).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Open,
+    OpenFolder,
+    CopyPath,
+    CopyFile,
+    OpenWith,
+    Properties,
+}
+
+impl FileAction {
+    /// Пункты меню результата; основные четыре — первыми, затем существующие
+    /// команды оболочки. Индекс 4 отделён разделителем.
+    const MENU: [FileAction; 6] = [
+        FileAction::Open,
+        FileAction::OpenFolder,
+        FileAction::CopyPath,
+        FileAction::CopyFile,
+        FileAction::OpenWith,
+        FileAction::Properties,
+    ];
+    const SEPARATOR_AT: usize = 4;
+
+    fn label(self) -> &'static str {
+        match self {
+            FileAction::Open => "Открыть",
+            FileAction::OpenFolder => "Открыть каталог",
+            FileAction::CopyPath => "Копировать путь",
+            FileAction::CopyFile => "Копировать файл",
+            FileAction::OpenWith => "Открыть с помощью…",
+            FileAction::Properties => "Свойства",
+        }
+    }
+
+    fn error_prefix(self) -> &'static str {
+        match self {
+            FileAction::Open => "Не удалось открыть",
+            FileAction::OpenFolder => "Не удалось открыть каталог",
+            FileAction::CopyPath => "Не удалось скопировать путь",
+            FileAction::CopyFile => "Не удалось скопировать файл",
+            FileAction::OpenWith => "Не удалось открыть с помощью",
+            FileAction::Properties => "Не удалось открыть свойства",
+        }
+    }
+}
+
+/// Краткое уведомление о результате действия (в нижней строке главного окна).
+#[derive(Debug, Clone)]
+struct ActionNotice {
+    text: String,
+    error: bool,
+    shown_at: std::time::Instant,
+}
+
+/// Открытое меню действий строки результата (общее для «⋯», правого клика и
+/// Shift+F10). Позиция — в экранных координатах egui.
+#[derive(Debug, Clone)]
+struct RowMenu {
+    path: String,
+    anchor: egui::Pos2,
+    selected: usize,
+    /// Время кадра, в котором меню открыли: клик открытия не должен сразу его закрывать.
+    opened_time: f64,
+}
+
+/// Действие в меню папки (в настройках).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderAction {
+    OpenFolder,
+    PurgeFolder,
+}
+
+impl FolderAction {
+    const MENU: [FolderAction; 2] = [FolderAction::OpenFolder, FolderAction::PurgeFolder];
+
+    fn label(self) -> &'static str {
+        match self {
+            FolderAction::OpenFolder => "Открыть папку",
+            FolderAction::PurgeFolder => "Удалить папку из списка и индекса…",
+        }
+    }
+}
+
+/// Открытое меню папки в настройках.
+#[derive(Debug, Clone)]
+struct FolderMenu {
+    root: String,
+    anchor: egui::Pos2,
+    selected: usize,
+    opened_time: f64,
+}
+
+/// Раздел окна настроек.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Folders,
+    Search,
+    Appearance,
+    About,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 5] = [
+        SettingsTab::General,
+        SettingsTab::Folders,
+        SettingsTab::Search,
+        SettingsTab::Appearance,
+        SettingsTab::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "Общие",
+            SettingsTab::Folders => "Папки и индексация",
+            SettingsTab::Search => "Поиск",
+            SettingsTab::Appearance => "Внешний вид",
+            SettingsTab::About => "О программе",
+        }
+    }
 }
 
 /// Результат фоновой загрузки индекса.
@@ -200,6 +328,20 @@ struct App {
     settings_text: String,
     /// Показать ручное редактирование списка (текстом) в панели настроек.
     edit_roots: bool,
+    /// Активный раздел окна настроек.
+    settings_tab: SettingsTab,
+    /// Уведомление о действии с результатом (в нижней строке главного окна).
+    notice: Option<ActionNotice>,
+    /// Открытое меню действий строки результата.
+    row_menu: Option<RowMenu>,
+    /// Прямоугольник выбранной строки (для привязки меню по Shift+F10).
+    selected_row_rect: Option<egui::Rect>,
+    /// Папка, ожидающая подтверждения удаления из списка и индекса.
+    confirm_purge: Option<String>,
+    /// Идёт фоновое удаление документов папки из индекса.
+    purge_running: bool,
+    /// Открытое меню действий папки в настройках.
+    folder_menu: Option<FolderMenu>,
     /// Идёт переиндексация в фоне.
     indexing: bool,
     /// Живой прогресс фоновой индексации (файлы/проценты).
@@ -331,6 +473,13 @@ impl App {
             focus_query: true,
             settings_text: storage::dedupe_roots(&settings.roots).join("\n"),
             edit_roots: false,
+            settings_tab: SettingsTab::Folders,
+            notice: None,
+            row_menu: None,
+            selected_row_rect: None,
+            confirm_purge: None,
+            purge_running: false,
+            folder_menu: None,
             indexing: false,
             progress: None,
             cancel: None,
@@ -809,16 +958,112 @@ impl App {
         }
     }
 
-    /// Клавиатура палитры: Esc — скрыть, ↑/↓ — выбор, Enter — открыть.
+    /// Уведомление в нижней строке главного окна.
+    fn set_notice(&mut self, text: impl Into<String>, error: bool) {
+        self.notice = Some(ActionNotice {
+            text: text.into(),
+            error,
+            shown_at: std::time::Instant::now(),
+        });
+    }
+
+    /// Убирает устаревшее уведомление и планирует перерисовку к его истечению.
+    fn sync_notice(&mut self, ctx: &egui::Context) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let ttl = if notice.error { 12 } else { 6 };
+        let elapsed = notice.shown_at.elapsed();
+        let total = std::time::Duration::from_secs(ttl);
+        if elapsed >= total {
+            self.notice = None;
+        } else {
+            ctx.request_repaint_after(total - elapsed);
+        }
+    }
+
+    /// Выполняет действие над файлом результата и показывает понятный итог/ошибку.
+    fn perform_file_action(&mut self, action: FileAction, path: &str, ctx: &egui::Context) {
+        let result = match action {
+            FileAction::Open => open_path(path),
+            FileAction::OpenFolder => reveal_in_folder(path),
+            FileAction::CopyPath => {
+                #[cfg(windows)]
+                {
+                    copy_text_to_clipboard(path)
+                }
+                #[cfg(not(windows))]
+                {
+                    ctx.copy_text(path.to_string());
+                    Ok(())
+                }
+            }
+            FileAction::CopyFile => copy_file_to_clipboard(path),
+            FileAction::OpenWith => open_with(path),
+            FileAction::Properties => show_properties(path),
+        };
+        match result {
+            Ok(()) => match action {
+                FileAction::CopyPath => self.set_notice("Путь скопирован в буфер обмена", false),
+                FileAction::CopyFile => self.set_notice(
+                    "Файл скопирован в буфер обмена — можно вставить в другую папку",
+                    false,
+                ),
+                _ => {}
+            },
+            Err(e) => self.set_notice(format!("{}: {e}", action.error_prefix()), true),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Клавиатура палитры: Esc — скрыть, ↑/↓ — выбор, Enter — открыть,
+    /// Shift+F10 — меню действий выбранного результата (↑/↓/Enter внутри меню).
     fn handle_palette_keys(&mut self, ctx: &egui::Context) {
         if self.show_settings || self.show_info {
             return;
         }
-        let (up, down, enter) = ctx.input(|i| {
+        // Открытое меню действий перехватывает клавиатуру.
+        if let Some(menu) = self.row_menu.clone() {
+            let (up, down, home, end, enter) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Home),
+                    i.key_pressed(egui::Key::End),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            let count = FileAction::MENU.len();
+            if let Some(menu) = self.row_menu.as_mut() {
+                if down {
+                    menu.selected = (menu.selected + 1) % count;
+                }
+                if up {
+                    menu.selected = (menu.selected + count - 1) % count;
+                }
+                if home {
+                    menu.selected = 0;
+                }
+                if end {
+                    menu.selected = count - 1;
+                }
+            }
+            if down || up || home || end {
+                ctx.request_repaint();
+            }
+            if enter {
+                let action = FileAction::MENU[menu.selected.min(count - 1)];
+                self.row_menu = None;
+                self.perform_file_action(action, &menu.path, ctx);
+            }
+            return;
+        }
+        let (up, down, enter, shift_f10) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::Enter),
+                i.modifiers.shift && i.key_pressed(egui::Key::F10),
             )
         });
         if self.hits.is_empty() {
@@ -832,8 +1077,25 @@ impl App {
             self.selected = self.selected.saturating_sub(1);
             self.scroll_to_selected = true;
         }
+        if shift_f10 {
+            if let Some(hit) = self.hits.get(self.selected) {
+                let anchor = self
+                    .selected_row_rect
+                    .map(|r| egui::pos2(r.right() - 244.0, r.top() + 34.0))
+                    .unwrap_or_else(|| ctx.screen_rect().center());
+                self.row_menu = Some(RowMenu {
+                    path: hit.path.clone(),
+                    anchor,
+                    selected: 0,
+                    opened_time: ctx.input(|i| i.time),
+                });
+                ctx.request_repaint();
+            }
+            return;
+        }
         if enter && let Some(hit) = self.hits.get(self.selected) {
-            open_path(&hit.path);
+            let path = hit.path.clone();
+            self.perform_file_action(FileAction::Open, &path, ctx);
         }
     }
 
@@ -1014,6 +1276,7 @@ impl App {
 
     fn run_search(&mut self) {
         self.pending_search = false;
+        self.row_menu = None;
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         let Some(index) = self.index.clone() else {
@@ -1232,6 +1495,18 @@ impl App {
                     }
                     ctx.request_repaint();
                 }
+                Job::FolderPurged { root, result } => {
+                    self.purge_running = false;
+                    self.invalidate_folder_counts();
+                    let msg = match result {
+                        Ok(n) => format!("Удалено из индекса: {n} документов · папка {root}"),
+                        Err(e) => format!("Не удалось удалить папку из индекса: {e}"),
+                    };
+                    self.status = msg.clone();
+                    if !self.indexing {
+                        self.reload_async(ctx, Some(msg));
+                    }
+                }
             }
         }
         #[cfg(not(windows))]
@@ -1280,8 +1555,115 @@ impl App {
         self.settings_text = storage::dedupe_roots(&settings.roots).join("\n");
         self.disabled_roots = storage::dedupe_roots(&settings.disabled_roots);
         self.pause_on_active = settings.pause_on_active;
+        self.auto_index = settings.auto_index;
+        self.advanced_query = settings.advanced_query;
+        self.prevent_sleep = settings.prevent_sleep;
+        self.autostart = settings.autostart;
+        self.row_menu = None;
+        self.folder_menu = None;
+        self.confirm_purge = None;
         self.show_info = false;
         self.show_settings = true;
+        self.settings_tab = SettingsTab::Folders;
+    }
+
+    /// Сохраняет все настройки из панели в `settings.json` (без запуска индексации).
+    fn save_all_settings_ui(&mut self) -> bool {
+        let index_dir = storage::index_dir();
+        let roots: Vec<String> = parse_roots(&self.settings_text);
+        let mut settings = storage::load_settings(&index_dir);
+        settings.roots = roots;
+        settings.auto_index = self.auto_index;
+        settings.pause_on_active = self.pause_on_active;
+        settings.advanced_query = self.advanced_query;
+        settings.prevent_sleep = self.prevent_sleep;
+        settings.autostart = self.autostart;
+        settings.disabled_roots = storage::dedupe_roots(&self.disabled_roots);
+        if let Err(e) = storage::save_settings(&index_dir, &settings) {
+            self.status = format!("Не удалось сохранить настройки: {e}");
+            return false;
+        }
+        true
+    }
+
+    /// Кнопки «Сохранить и проиндексировать» / «Проиндексировать сейчас»:
+    /// сохраняют настройки и ставят индексацию (сразу — при force).
+    fn save_and_index_ui(&mut self, force: bool) {
+        if !self.save_all_settings_ui() {
+            return;
+        }
+        self.restart_watcher();
+        let roots = parse_roots(&self.settings_text);
+        if roots.is_empty() {
+            self.status = "Папки не заданы — индексировать нечего.".to_string();
+            return;
+        }
+        if force {
+            self.force_index();
+        } else {
+            self.request_index(roots);
+        }
+    }
+
+    /// Удаляет папку из списка настроек и запускает фоновое удаление её
+    /// документов из индекса (файлы на диске не трогаются).
+    fn request_purge_folder(&mut self, root: String) {
+        if self.purge_running {
+            return;
+        }
+        if self.indexing {
+            self.status =
+                "Дождитесь окончания индексации, затем удалите папку из индекса.".to_string();
+            return;
+        }
+        if self.index_error {
+            self.status = "Индекс повреждён — удаление документов недоступно.".to_string();
+            return;
+        }
+        let key = storage::root_key(&root);
+        let kept_lines: Vec<String> = self
+            .settings_text
+            .lines()
+            .filter(|line| {
+                !parse_roots(line)
+                    .first()
+                    .is_some_and(|p| storage::root_key(p) == key)
+            })
+            .map(str::to_string)
+            .collect();
+        self.settings_text = kept_lines.join("\n");
+        self.disabled_roots.retain(|r| storage::root_key(r) != key);
+        let remaining = parse_roots(&self.settings_text);
+        let index_dir = storage::index_dir();
+        let mut settings = storage::load_settings(&index_dir);
+        settings.roots = remaining.clone();
+        settings.disabled_roots = self.disabled_roots.clone();
+        if let Err(e) = storage::save_settings(&index_dir, &settings) {
+            self.status = format!("Не удалось сохранить настройки: {e}");
+            return;
+        }
+        self.purge_running = true;
+        // Вотчер не должен конкурировать за IndexLock с удалением документов;
+        // после перечитывания индекса он перезапустится сам.
+        self.watcher = None;
+        self.invalidate_folder_counts();
+        self.status = format!("Удаление документов папки из индекса: {root}");
+        let tx = self.job_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let dir = index_dir;
+        let root_bg = root.clone();
+        std::thread::spawn(move || {
+            let result = poiskovik::indexer::incremental::remove_documents_under_roots(
+                &dir,
+                std::slice::from_ref(&root_bg),
+                &remaining,
+            );
+            let _ = tx.send(Job::FolderPurged {
+                root: root_bg,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     /// Переключает светлую/тёмную тему и сохраняет выбор.
@@ -1795,30 +2177,6 @@ fn badge_style(name: &str) -> (egui::Color32, &'static str) {
         "ppt" | "pptx" | "odp" => (egui::Color32::from_rgb(168, 107, 76), "PPTX"),
         "zip" | "7z" | "rar" => (egui::Color32::from_rgb(154, 123, 80), "ZIP"),
         _ => (egui::Color32::from_rgb(100, 116, 139), "FILE"),
-    }
-}
-
-/// Пункты меню результата: те же команды, что в контекстном меню Проводника.
-fn hit_actions(ui: &mut egui::Ui, path: &str, open_selected: &mut Option<String>) {
-    if ui.button("Открыть").clicked() {
-        *open_selected = Some(path.to_string());
-        ui.close_menu();
-    }
-    if ui.button("Открыть с помощью…").clicked() {
-        open_with(path);
-        ui.close_menu();
-    }
-    if ui.button("Показать в папке").clicked() {
-        reveal_in_folder(path);
-        ui.close_menu();
-    }
-    if ui.button("Копировать путь").clicked() {
-        ui.ctx().copy_text(path.to_string());
-        ui.close_menu();
-    }
-    if ui.button("Свойства").clicked() {
-        show_properties(path);
-        ui.close_menu();
     }
 }
 

@@ -1,5 +1,6 @@
 //! Тесты GUI: тема, иконка, фильтры, индексация и поиск.
 
+use super::palette::footer_summary;
 use super::*;
 use poiskovik::core::Category;
 use poiskovik::core::Document;
@@ -575,6 +576,92 @@ fn ico_contains_multiple_sizes_for_windows_scaling() {
     for want in [16, 32, 48, 256] {
         assert!(sizes.contains(&want), "в ICO нет размера {want}: {sizes:?}");
     }
+}
+
+#[test]
+fn result_actions_match_requirements_and_menu_order() {
+    let labels: Vec<&str> = FileAction::MENU.iter().map(|a| a.label()).collect();
+    assert_eq!(
+        &labels[..4],
+        &[
+            "Открыть",
+            "Открыть каталог",
+            "Копировать путь",
+            "Копировать файл"
+        ]
+    );
+    assert!(labels.contains(&"Открыть с помощью…"));
+    assert!(labels.contains(&"Свойства"));
+    let tabs: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();
+    assert_eq!(
+        tabs,
+        vec![
+            "Общие",
+            "Папки и индексация",
+            "Поиск",
+            "Внешний вид",
+            "О программе"
+        ]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn clipboard_separates_file_and_path_and_reports_missing_files() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("poiskovik_clip_{}_{}", std::process::id(), unique));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("буфер.txt");
+    std::fs::write(&file, "содержимое для буфера").unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    copy_file_to_clipboard(&path).expect("файл должен попасть в CF_HDROP");
+    let files = clipboard_files_for_test();
+    assert_eq!(files.len(), 1, "в буфере один файл: {files:?}");
+    let got = files[0].to_lowercase();
+    assert!(
+        got.ends_with("буфер.txt")
+            && got.contains(&dir.file_name().unwrap().to_string_lossy().to_lowercase()),
+        "путь файла в CF_HDROP: {}",
+        files[0]
+    );
+    assert!(
+        clipboard_text_for_test().is_none(),
+        "копирование файла не должно подменяться текстом пути"
+    );
+
+    let text_path = r"C:\work\проект\отчёт.pdf";
+    copy_text_to_clipboard(text_path).expect("текст пути в буфере");
+    assert_eq!(clipboard_text_for_test().as_deref(), Some(text_path));
+    assert!(
+        clipboard_files_for_test().is_empty(),
+        "копирование пути не должно подменяться файлом"
+    );
+
+    let missing = dir.join("удалённый.txt").to_string_lossy().into_owned();
+    let err = copy_file_to_clipboard(&missing).unwrap_err();
+    assert!(err.contains("не найден"), "понятная ошибка: {err}");
+    let err = open_path(&missing).unwrap_err();
+    assert!(err.contains("не найден"), "понятная ошибка открытия: {err}");
+    let err = reveal_in_folder(&missing).unwrap_err();
+    assert!(err.contains("не найден"), "понятная ошибка каталога: {err}");
+    let _ = copy_file_to_clipboard(&dir.to_string_lossy());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn footer_does_not_claim_zero_results_before_search() {
+    assert_eq!(footer_summary("", 0, false), "Введите запрос для поиска");
+    assert_eq!(footer_summary("   ", 0, false), "Введите запрос для поиска");
+    assert_eq!(footer_summary("пр", 0, false), "Введите минимум 3 символа");
+    assert_eq!(footer_summary("проект", 0, true), "Идёт поиск…");
+    assert_eq!(footer_summary("проект", 0, false), "Найдено: 0 файлов");
+    assert_eq!(footer_summary("проект", 1, false), "Найдено: 1 файл");
+    assert_eq!(footer_summary("проект", 5, false), "Найдено: 5 файлов");
 }
 
 #[test]

@@ -430,6 +430,120 @@ fn apply_impl(
     }))
 }
 
+/// Удаляет из индекса документы, лежащие в папках `remove_roots`, кроме
+/// путей, покрытых `keep_roots` (например, вложенная оставшаяся папка).
+///
+/// Используется явным действием «Удалить папку из списка и индекса» в
+/// настройках: в отличие от выключения обновления (`disabled_roots`), здесь
+/// документы действительно убираются из Tantivy/метаданных. Сами файлы на
+/// диске не затрагиваются. Возвращает число удалённых документов.
+pub fn remove_documents_under_roots(
+    dir: &Path,
+    remove_roots: &[String],
+    keep_roots: &[String],
+) -> Result<usize, String> {
+    if remove_roots.is_empty() {
+        return Ok(0);
+    }
+    let should_remove = |path: &str| -> bool {
+        remove_roots
+            .iter()
+            .any(|root| storage::root_covers(root, path))
+            && !keep_roots
+                .iter()
+                .any(|root| storage::root_covers(root, path))
+    };
+
+    let lock = storage::IndexLock::try_acquire(dir).map_err(|e| e.to_string())?;
+    let Some(_lock) = lock else {
+        return Err("индекс занят другим процессом (индексация или обновление)".to_string());
+    };
+
+    let has_tantivy = dir.join("tantivy").join("meta.json").exists();
+    let has_legacy = dir.join("index.bin").exists() || dir.join("index.json").exists();
+    // В unit-тестах Tantivy по умолчанию выключен, но потоковый проход мог
+    // создать именно Tantivy-каталог — ориентируемся на фактический индекс.
+    let use_tantivy = if tantivy_engine::enabled() {
+        true
+    } else {
+        !has_legacy && has_tantivy
+    };
+    if !use_tantivy {
+        let docs = match storage::load_outcome(dir) {
+            storage::LoadOutcome::Loaded(docs) => docs,
+            storage::LoadOutcome::Missing => return Ok(0),
+            storage::LoadOutcome::Corrupt(msg) => return Err(format!("индекс повреждён: {msg}")),
+        };
+        let before = docs.len();
+        let kept: Vec<_> = docs
+            .into_iter()
+            .filter(|doc| !should_remove(&doc.path))
+            .collect();
+        let removed = before.saturating_sub(kept.len());
+        if removed > 0 {
+            storage::save(dir, &kept).map_err(|e| format!("не удалось сохранить индекс: {e}"))?;
+        }
+        return Ok(removed);
+    }
+
+    let mut meta = storage::load_docs_meta(dir);
+    let mut containers = storage::load_containers(dir);
+    let removed_keys: Vec<String> = meta
+        .keys()
+        .filter(|key| should_remove(key))
+        .cloned()
+        .collect();
+    let removed_containers: Vec<String> = containers
+        .keys()
+        .filter(|key| should_remove(key))
+        .cloned()
+        .collect();
+    if removed_keys.is_empty() && removed_containers.is_empty() {
+        return Ok(0);
+    }
+
+    let mut dedup = tantivy_engine::DedupState::from_meta(&meta);
+    let mut batch = if removed_keys.is_empty() {
+        Vec::new()
+    } else {
+        tantivy_engine::dedup_promote_removed(&removed_keys, &meta, &mut dedup, dir)
+    };
+    for key in &removed_keys {
+        meta.remove(key);
+    }
+    for key in &removed_containers {
+        containers.remove(key);
+    }
+
+    if !batch.is_empty() || !removed_keys.is_empty() {
+        let mut writer = StreamWriter::open_or_create(dir).map_err(|e| format!("Tantivy: {e}"))?;
+        if !batch.is_empty() {
+            writer
+                .upsert_owned(&mut batch)
+                .map_err(|e| format!("Tantivy: {e}"))?;
+        }
+        if !removed_keys.is_empty() {
+            writer
+                .delete_keys(&removed_keys)
+                .map_err(|e| format!("Tantivy: {e}"))?;
+        }
+        writer.commit().map_err(|e| format!("Tantivy: {e}"))?;
+    }
+    if !removed_keys.is_empty() {
+        storage::append_meta_ops(dir, &[storage::MetaOp::Delete(removed_keys.clone())])
+            .map_err(|e| e.to_string())?;
+        storage::compact_meta_if_needed(dir, &meta).map_err(|e| e.to_string())?;
+    }
+    if !removed_containers.is_empty() {
+        storage::save_containers(dir, &containers).map_err(|e| e.to_string())?;
+    }
+    if !removed_keys.is_empty() || !removed_containers.is_empty() {
+        storage::save_dups(dir, &meta).map_err(|e| format!("docs_dups: {e}"))?;
+        let _ = storage::update_index_summary(dir, meta.len(), dir_size(&dir.join("tantivy")));
+    }
+    Ok(removed_keys.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +572,123 @@ mod tests {
             zip.write_all(text.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn removing_folder_documents_purges_only_that_folder() {
+        let base = temp_dir("purge");
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let a_file = root_a.join("a.txt");
+        let b_file = root_b.join("b.txt");
+        std::fs::write(&a_file, "маркер удаляемой папки").unwrap();
+        std::fs::write(&b_file, "маркер остающейся папки").unwrap();
+        let index_dir = temp_dir("purge_index");
+        let roots = vec![
+            root_a.to_string_lossy().into_owned(),
+            root_b.to_string_lossy().into_owned(),
+        ];
+        crate::indexer::streaming::index_folders_streaming(
+            &index_dir,
+            &roots,
+            &crate::indexer::ScanProgress::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("индексация двух папок");
+        assert_eq!(storage::load_docs_meta(&index_dir).len(), 2);
+
+        let removed = remove_documents_under_roots(
+            &index_dir,
+            std::slice::from_ref(&roots[0]),
+            std::slice::from_ref(&roots[1]),
+        )
+        .expect("очистка папки");
+        assert_eq!(removed, 1);
+        let meta = storage::load_docs_meta(&index_dir);
+        assert_eq!(meta.len(), 1);
+        assert!(meta.keys().any(|k| k.ends_with("b.txt")));
+        assert!(!meta.keys().any(|k| k.ends_with("a.txt")));
+        let engine = tantivy_engine::TantivyEngine::open(&index_dir).expect("движок после очистки");
+        let old = engine.search_with_total(
+            "удаляемой",
+            &crate::search::SearchOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(old.1, 0, "документы удалённой папки не находятся");
+        let kept = engine.search_with_total(
+            "остающейся",
+            &crate::search::SearchOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(kept.1, 1, "документы оставшейся папки на месте");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&index_dir);
+    }
+
+    #[test]
+    fn removing_parent_folder_keeps_documents_of_nested_remaining_root() {
+        let base = temp_dir("purge_nested");
+        let parent = base.join("parent");
+        let child = parent.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(parent.join("outer.txt"), "маркерхвост").unwrap();
+        std::fs::write(child.join("inner.txt"), "маркервложенный").unwrap();
+        let index_dir = temp_dir("purge_nested_index");
+        let roots = vec![parent.to_string_lossy().into_owned()];
+        crate::indexer::streaming::index_folders_streaming(
+            &index_dir,
+            &roots,
+            &crate::indexer::ScanProgress::default(),
+            &AtomicBool::new(false),
+        )
+        .expect("индексация вложенной папки");
+        assert_eq!(storage::load_docs_meta(&index_dir).len(), 2);
+        let removed = remove_documents_under_roots(
+            &index_dir,
+            std::slice::from_ref(&roots[0]),
+            &[child.to_string_lossy().into_owned()],
+        )
+        .expect("очистка родительской папки");
+        assert_eq!(
+            removed, 1,
+            "удалён только документ вне оставленной вложенной папки"
+        );
+        let meta = storage::load_docs_meta(&index_dir);
+        assert_eq!(meta.len(), 1);
+        assert!(meta.keys().any(|k| k.ends_with("inner.txt")));
+        let engine = tantivy_engine::TantivyEngine::open(&index_dir).expect("движок");
+        assert_eq!(
+            engine
+                .search(
+                    "маркерхвост",
+                    &crate::search::SearchOptions {
+                        limit: 10,
+                        ..Default::default()
+                    }
+                )
+                .len(),
+            0
+        );
+        assert_eq!(
+            engine
+                .search(
+                    "маркервложенный",
+                    &crate::search::SearchOptions {
+                        limit: 10,
+                        ..Default::default()
+                    }
+                )
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&index_dir);
     }
 
     #[test]

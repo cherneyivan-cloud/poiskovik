@@ -19,27 +19,19 @@ impl App {
                     self.palette_content(ctx, ui);
                 });
         });
+        self.draw_row_menu(ctx);
     }
 
     /// Строка заголовка: название/иконка/«В сети» слева и стандартные кнопки
     /// управления окном справа. Окно перетаскивается за строку заголовка.
-    fn draw_titlebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    pub(super) fn draw_titlebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
-        let radius = if maximized { 0.0 } else { 12.0 };
         let (rect, bar_resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 48.0),
             egui::Sense::click_and_drag(),
         );
-        ui.painter().rect_filled(
-            rect,
-            egui::Rounding {
-                nw: radius,
-                ne: radius,
-                sw: 0.0,
-                se: 0.0,
-            },
-            c_titlebar(),
-        );
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(0.0), c_titlebar());
         ui.painter().hline(
             rect.x_range(),
             rect.bottom() - 0.5,
@@ -204,10 +196,12 @@ impl App {
         let rows = std::mem::take(&mut self.rows);
         let footer_reserve = 32.0_f32;
         let panel_height = (ui.available_height() - footer_reserve).max(160.0);
-        let mut open_selected: Option<String> = None;
+        let mut pending_action: Option<(FileAction, String)> = None;
+        let mut menu_request: Option<RowMenu> = None;
         let mut reload_requested = false;
         let mut settings_requested = false;
         let mut index_requested = false;
+        self.selected_row_rect = None;
 
         let panel = egui::Frame::none()
             .fill(c_window())
@@ -417,6 +411,7 @@ impl App {
                             } else {
                                 c_border()
                             };
+                            let mut child_clicked = false;
                             let card = egui::Frame::none()
                                 .fill(fill)
                                 .stroke(egui::Stroke::new(1.0_f32, card_stroke))
@@ -455,21 +450,19 @@ impl App {
                                             }
                                             if selected {
                                                 ui.add_space(5.0);
-                                                ui.horizontal(|ui| {
-                                                    if ui.small_button("Открыть").clicked() {
-                                                        open_selected = Some(row.path.clone());
-                                                    }
-                                                    if ui.small_button("С помощью").clicked() {
-                                                        open_with(&row.path);
-                                                    }
-                                                    if ui.small_button("В папке").clicked() {
-                                                        reveal_in_folder(&row.path);
-                                                    }
-                                                    if ui.small_button("Копировать путь").clicked() {
-                                                        ui.ctx().copy_text(row.path.clone());
-                                                    }
-                                                    if ui.small_button("Свойства").clicked() {
-                                                        show_properties(&row.path);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let actions = [
+                                                        ("Открыть", FileAction::Open),
+                                                        ("Открыть каталог", FileAction::OpenFolder),
+                                                        ("Копировать путь", FileAction::CopyPath),
+                                                        ("Копировать файл", FileAction::CopyFile),
+                                                    ];
+                                                    for (label, action) in actions {
+                                                        if ui.small_button(label).clicked() {
+                                                            child_clicked = true;
+                                                            pending_action =
+                                                                Some((action, row.path.clone()));
+                                                        }
                                                     }
                                                 });
                                             }
@@ -477,19 +470,26 @@ impl App {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Min),
                                             |ui| {
-                                                ui.menu_button(
-                                                    egui::RichText::new("...")
-                                                        .color(c_muted())
-                                                        .size(12.0),
-                                                    |ui| {
-                                                        hit_actions(ui, &row.path, &mut open_selected);
-                                                    },
-                                                )
-                                                .response
-                                                .on_hover_text(
-                                                    "Открыть, «с помощью», показать в папке, \
-                                                     копировать путь, свойства",
+                                                let more_resp = more_button(ui, selected);
+                                                let more_rect = more_resp.rect;
+                                                let more_activated =
+                                                    more_resp.clicked() || key_activated(ui, &more_resp);
+                                                let _ = more_resp.on_hover_text(
+                                                    "Действия с файлом: открыть, открыть каталог, \
+                                                     копировать путь, копировать файл (Shift+F10)",
                                                 );
+                                                if more_activated {
+                                                    child_clicked = true;
+                                                    menu_request = Some(RowMenu {
+                                                        path: row.path.clone(),
+                                                        anchor: egui::pos2(
+                                                            more_rect.right() - 236.0,
+                                                            more_rect.bottom() + 2.0,
+                                                        ),
+                                                        selected: 0,
+                                                        opened_time: ui.input(|i| i.time),
+                                                    });
+                                                }
                                                 ui.label(
                                                     egui::RichText::new(format!(
                                                         "{} · {} · {}",
@@ -511,35 +511,60 @@ impl App {
                                         );
                                     });
                                 });
-                            let frame_resp = card.response.interact(egui::Sense::click());
-                            if !selected && frame_resp.hovered() {
+                            let card_rect = card.response.rect;
+                            let (primary_click, secondary_click, double_click, click_pos, now) =
+                                ui.ctx().input(|i| {
+                                    (
+                                        i.pointer.primary_clicked(),
+                                        i.pointer.secondary_clicked(),
+                                        i.pointer
+                                            .button_double_clicked(egui::PointerButton::Primary),
+                                        i.pointer.interact_pos(),
+                                        i.time,
+                                    )
+                                });
+                            let over_card =
+                                click_pos.is_some_and(|pos| card_rect.contains(pos));
+                            let hovered = ui
+                                .ctx()
+                                .input(|i| i.pointer.hover_pos())
+                                .is_some_and(|pos| card_rect.contains(pos));
+                            if !selected && hovered {
                                 ui.painter().rect_stroke(
-                                    frame_resp.rect,
+                                    card_rect,
                                     egui::Rounding::same(8.0),
                                     egui::Stroke::new(1.0_f32, c_search_border()),
                                 );
                             }
-                            frame_resp.context_menu(|ui| {
-                                hit_actions(ui, &row.path, &mut open_selected)
-                            });
+                            if secondary_click && over_card {
+                                menu_request = Some(RowMenu {
+                                    path: row.path.clone(),
+                                    anchor: click_pos.unwrap_or(card_rect.left_top()),
+                                    selected: 0,
+                                    opened_time: now,
+                                });
+                            }
                             if selected {
+                                self.selected_row_rect = Some(card_rect);
                                 ui.painter().rect_filled(
                                     egui::Rect::from_min_size(
-                                        frame_resp.rect.left_top() + egui::vec2(0.0, 7.0),
-                                        egui::vec2(3.0, (frame_resp.rect.height() - 14.0).max(8.0)),
+                                        card_rect.left_top() + egui::vec2(0.0, 7.0),
+                                        egui::vec2(3.0, (card_rect.height() - 14.0).max(8.0)),
                                     ),
                                     egui::Rounding::same(2.0),
                                     c_accent(),
                                 );
                             }
-                            if frame_resp.clicked() {
-                                self.selected = i;
-                            }
-                            if frame_resp.double_clicked() {
-                                open_selected = Some(row.path.clone());
+                            if !child_clicked && over_card {
+                                if double_click {
+                                    pending_action =
+                                        Some((FileAction::Open, row.path.clone()));
+                                } else if primary_click {
+                                    self.selected = i;
+                                }
                             }
                             if selected && self.scroll_to_selected {
-                                frame_resp.scroll_to_me(Some(egui::Align::Center));
+                                ui.scroll_to_rect(card_rect, Some(egui::Align::Center));
                             }
                             ui.add_space(6.0);
                         }
@@ -549,6 +574,9 @@ impl App {
         let _ = panel_rect;
         self.rows = rows;
         self.scroll_to_selected = false;
+        if let Some(menu) = menu_request {
+            self.row_menu = Some(menu);
+        }
         if reload_requested {
             self.reload_async(ctx, None);
         }
@@ -558,18 +586,21 @@ impl App {
         if index_requested {
             self.force_index();
         }
-        if let Some(path) = open_selected {
-            open_path(&path);
+        if let Some((action, path)) = pending_action {
+            self.perform_file_action(action, &path, ctx);
         }
 
         // Нижняя строка: число найденных файлов слева и подсказки клавиатуры справа.
         ui.add_space(10.0);
-        let total = if self.query.trim().is_empty() || !query_ready(&self.query) {
-            0
+        // Низкая строка не должна утверждать «Найдено: 0 файлов», пока поиск ещё
+        // не выполнялся: пустой/короткий запрос или идущий поиск подписываются явно.
+        let mut left = if self.loading && self.index.is_none() {
+            "Загрузка индекса…".to_string()
+        } else if self.index_error {
+            "Индекс недоступен".to_string()
         } else {
-            self.hits_total
+            footer_summary(&self.query, self.hits_total, self.searching)
         };
-        let mut left = format!("Найдено: {total} {}", plural_files(total));
         if self.indexing {
             left.push(' ');
             left.push_str(&match self.progress.as_ref() {
@@ -599,9 +630,21 @@ impl App {
                 },
                 None => "· индексация: подготовка…".to_string(),
             });
-        } else if self.loading {
+        } else if self.loading && self.index.is_some() {
             left.push_str(" · загрузка индекса…");
         }
+        let (left_text, left_color) = if let Some(notice) = &self.notice {
+            (
+                notice.text.clone(),
+                if notice.error {
+                    c_pdf()
+                } else {
+                    c_accent_text()
+                },
+            )
+        } else {
+            (left, c_muted())
+        };
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -617,18 +660,115 @@ impl App {
                         .size(11.5),
                 );
                 ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("Shift+F10 — действия")
+                        .color(c_muted())
+                        .size(11.5),
+                )
+                .on_hover_text(
+                    "Меню действий выбранного результата: открыть, открыть каталог, \
+                     копировать путь, копировать файл, открыть с помощью, свойства",
+                );
+                ui.add_space(12.0);
                 ui.label(egui::RichText::new("выбор").color(c_muted()).size(11.5));
                 ui.add_space(4.0);
                 draw_arrows(ui);
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(left).color(c_muted()).size(11.5))
-                            .truncate(),
-                    );
+                    let label = egui::Label::new(
+                        egui::RichText::new(&left_text).color(left_color).size(11.5),
+                    )
+                    .truncate();
+                    let resp = ui.add(label);
+                    if self.notice.is_some() {
+                        resp.on_hover_text(&left_text);
+                    }
                 });
             });
         });
+    }
+
+    /// Всплывающее меню действий строки результата: открывается кнопкой «•••»,
+    /// правым кликом по карточке или Shift+F10; закрывается Esc/кликом вне.
+    fn draw_row_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.row_menu.clone() else {
+            return;
+        };
+        let width = 236.0_f32;
+        let item_h = 32.0_f32;
+        let sep_h = 9.0_f32;
+        let padding = 6.0_f32;
+        let height = padding * 2.0 + item_h * FileAction::MENU.len() as f32 + sep_h;
+        let screen = ctx.screen_rect();
+        let pos = egui::pos2(
+            menu.anchor.x.clamp(
+                screen.left() + 6.0,
+                (screen.right() - width - 6.0).max(screen.left() + 6.0),
+            ),
+            menu.anchor.y.clamp(
+                screen.top() + 6.0,
+                (screen.bottom() - height - 6.0).max(screen.top() + 6.0),
+            ),
+        );
+        let mut activated: Option<FileAction> = None;
+        let area = egui::Area::new(egui::Id::new("poiskovik_row_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(c_window())
+                    .stroke(egui::Stroke::new(1.0_f32, c_border()))
+                    .rounding(egui::Rounding::same(8.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 6.0),
+                        blur: 18.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(38),
+                    })
+                    .inner_margin(egui::Margin::same(padding))
+                    .show(ui, |ui| {
+                        ui.set_width(width - padding * 2.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        for (idx, action) in FileAction::MENU.iter().enumerate() {
+                            if idx == FileAction::SEPARATOR_AT {
+                                ui.add_space(3.0);
+                                let (line, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 1.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    line,
+                                    egui::Rounding::same(0.0),
+                                    c_border(),
+                                );
+                                let (gap, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 2.0),
+                                    egui::Sense::hover(),
+                                );
+                                let _ = gap;
+                            }
+                            let selected = idx == menu.selected;
+                            let resp = row_menu_item(ui, *action, selected);
+                            if resp.clicked() {
+                                activated = Some(*action);
+                            }
+                        }
+                    });
+            });
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_click()
+                && i.time > menu.opened_time + 0.0001
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area.response.rect.contains(p))
+        });
+        if let Some(action) = activated {
+            self.row_menu = None;
+            self.perform_file_action(action, &menu.path, ctx);
+        } else if clicked_outside {
+            self.row_menu = None;
+        }
     }
 
     fn draw_search_box(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -771,6 +911,47 @@ enum StateIcon {
 /// Пустое/служебное состояние панели результатов: иконка в мягком квадрате,
 /// заголовок и пояснение. Результаты поиска остаются реальными — здесь только
 /// состояния до запроса, загрузки, выполнения и отсутствия результатов.
+/// Пункт меню действий результата: строка во всю ширину меню, подсветка при
+/// наведении и при выборе с клавиатуры (↑/↓).
+fn row_menu_item(ui: &mut egui::Ui, action: FileAction, selected: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+    let active = resp.hovered() || selected;
+    if active {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(5.0), c_chip_active_bg());
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(5.0),
+            egui::Stroke::new(1.0_f32, c_accent()),
+        );
+    }
+    let color = if active { c_accent_text() } else { c_text() };
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        action.label(),
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Подпись счётчика в нижней строке главного окна.
+pub(super) fn footer_summary(query: &str, total: usize, searching: bool) -> String {
+    if query.trim().is_empty() {
+        "Введите запрос для поиска".to_string()
+    } else if !query_ready(query) {
+        "Введите минимум 3 символа".to_string()
+    } else if searching {
+        "Идёт поиск…".to_string()
+    } else {
+        format!("Найдено: {total} {}", plural_files(total))
+    }
+}
+
 fn plural_files(n: usize) -> &'static str {
     let n = n % 100;
     if (11..=14).contains(&n) {

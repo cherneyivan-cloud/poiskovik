@@ -90,7 +90,11 @@ fn serve_returns_xml_results() {
     assert!(page.contains("Открыть папку"), "страница: {page}");
     assert!(page.contains("Копировать путь"), "страница: {page}");
     assert!(page.contains("Тип файла"), "страница: {page}");
-    assert!(page.contains("Чертёжи DWG"), "страница: {page}");
+    assert!(page.contains("data-tab=\"dwg\""), "страница: {page}");
+    assert!(page.contains("Таблицы"), "страница: {page}");
+    assert!(page.contains("Документы"), "страница: {page}");
+    assert!(page.contains("Дата изменения"), "страница: {page}");
+    assert!(page.contains("Папка"), "страница: {page}");
     assert!(page.contains("/api/open?mode="), "страница: {page}");
     assert!(page.contains("data-raw="), "страница: {page}");
 
@@ -246,12 +250,12 @@ fn web_and_desktop_report_real_total_beyond_limit() {
         "HTML должен передавать точный total в JS"
     );
     assert!(
-        html.contains("Найдено 120 файлов"),
+        html.contains("Найдено: 120 файлов"),
         "серверный статус должен показывать 120 файлов"
     );
     assert!(
-        html.contains("(показано 10)"),
-        "при этом показывается только первая страница"
+        html.contains("Показано ") && html.contains("const TOTAL=120;"),
+        "пагинация и точный total передаются на страницу"
     );
     let xml = request("/search?q=needlecommon&format=xml&num=10");
     assert!(
