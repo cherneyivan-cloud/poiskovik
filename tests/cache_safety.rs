@@ -908,8 +908,12 @@ fn v5_external_content_store_migration_promote_and_rollback() {
     assert!(next5.join("docs_content.dat").exists());
     assert!(next5.join("docs_content.idx").exists());
     assert!(next5.join("docs_dups.bin").exists());
-    let store = poiskovik::storage::ContentStore::load(&next5);
-    assert_eq!(store.len(), 3, "три уникальных непустых content в стор");
+    {
+        // Читатель держит открытый docs_content.dat; на Windows его нужно
+        // закрыть до атомарного переключения next -> current.
+        let store = poiskovik::storage::ContentStore::load(&next5);
+        assert_eq!(store.len(), 3, "три уникальных непустых content в стор");
+    }
 
     // Сырой docstore кандидата не содержит content, все 4 документа на месте.
     {

@@ -210,15 +210,17 @@ fn build_schema_external(tokenizer: &str) -> (Schema, Fields) {
 
 fn build_schema_variant(tokenizer: &str, store_content: bool) -> (Schema, Fields) {
     // Схема v2 (V2): позиции нужны только content (фразы/AROUND). Для
-    // path/name/title оставляем частоты, но без позиций и fieldnorms —
-    // меньше .pos/.fieldnorm и термо-словарей. Ключ не храним в docstore,
-    // category храним компактной строкой (нужна SearchHit.category).
+    // path/name/title оставляем частоты и fieldnorms (без позиций): .pos и
+    // термо-словари не растут, а BM25-ранжирование совпадает с прежним —
+    // без fieldnorms длинные пути/имена получали тот же буст, что и короткие,
+    // и выдача на реальном кеше сильно переставлялась (проверено замером).
+    // Ключ не храним в docstore, category храним компактной строкой (нужна
+    // SearchHit.category).
     let short = TextOptions::default()
         .set_indexing_options(
             TextFieldIndexing::default()
                 .set_tokenizer(tokenizer)
-                .set_index_option(IndexRecordOption::WithFreqs)
-                .set_fieldnorms(false),
+                .set_index_option(IndexRecordOption::WithFreqs),
         )
         .set_stored();
     let content_opts = if store_content {
@@ -2113,21 +2115,33 @@ fn rebuild_index(
             .map_err(|e| format!("сайдкар дубликатов кандидата: {e}"))?;
     }
 
+    // Сначала дожидаемся фоновых авто-merge после чекпоинт-коммитов и
+    // закрываем первый писатель. Иначе явный merge гоняется с фоновыми (на
+    // большом индексе это давало ошибку SegmentManager: часть сегментов уже
+    // слита автоматически). Затем новым писателем с NoMergePolicy сливаем
+    // оставшиеся сегменты одним проходом без конкурентов.
+    writer
+        .wait_merging_threads()
+        .map_err(|e| format!("завершение фоновых merge кандидата: {e}"))?;
+    let mut merger: tantivy::IndexWriter = index
+        .writer_with_num_threads(threads, 64 * 1024 * 1024)
+        .map_err(|e| format!("writer merge кандидата: {e}"))?;
+    merger.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
     let mut ids = index
         .searchable_segment_ids()
         .map_err(|e| format!("список сегментов кандидата: {e}"))?;
     if ids.len() > 1 {
         ids.sort();
-        writer
+        merger
             .merge(&ids)
             .wait()
             .map_err(|e| format!("merge сегментов кандидата: {e}"))?;
     }
-    writer
+    merger
         .garbage_collect_files()
         .wait()
         .map_err(|e| format!("GC кандидата: {e}"))?;
-    writer
+    merger
         .wait_merging_threads()
         .map_err(|e| format!("завершение merge кандидата: {e}"))?;
 
@@ -2677,7 +2691,10 @@ mod tests {
             let opts = text_opts(field);
             let idx = opts.get_indexing_options().expect("indexed");
             assert_eq!(idx.index_option(), IndexRecordOption::WithFreqs);
-            assert!(!idx.fieldnorms());
+            assert!(
+                idx.fieldnorms(),
+                "path/name/title: fieldnorms нужны для BM25-ранжирования"
+            );
             assert!(opts.is_stored());
         }
         let content = text_opts(fields.content);

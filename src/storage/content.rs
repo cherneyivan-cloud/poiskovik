@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -148,20 +148,58 @@ impl CacheState {
     }
 }
 
+/// Читает точный диапазон по смещению, не меняя позицию файлового курсора
+/// (нужно для параллельного чтения TopDocs из нескольких потоков rayon).
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(buf, offset)?
+        };
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(buf, offset)?
+        };
+        #[cfg(not(any(windows, unix)))]
+        let n = {
+            use std::io::{Seek, SeekFrom};
+            let mut f = file.try_clone()?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read(buf)?
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF в content store",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
 /// Читатель внешнего content store для поиска/сниппетов.
 pub struct ContentStore {
-    dir: PathBuf,
     entries: HashMap<u64, ContentEntry>,
     cache: Mutex<CacheState>,
+    dat: Option<File>,
 }
 
 impl ContentStore {
-    pub fn load(dir: &Path) -> Self {
+    fn from_entries(dir: &Path, entries: HashMap<u64, ContentEntry>) -> Self {
+        let dat = File::open(dir.join(CONTENT_DAT_FILE)).ok();
         Self {
-            dir: dir.to_path_buf(),
-            entries: load_index_map(dir),
+            entries,
             cache: Mutex::new(CacheState::new()),
+            dat,
         }
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        Self::from_entries(dir, load_index_map(dir))
     }
 
     pub fn len(&self) -> usize {
@@ -180,10 +218,9 @@ impl ContentStore {
         if entry.codec != CODEC_ZSTD || entry.raw_len > 2 * 1024 * 1024 * 1024 {
             return None;
         }
-        let mut file = File::open(self.dir.join(CONTENT_DAT_FILE)).ok()?;
-        file.seek(SeekFrom::Start(entry.offset)).ok()?;
+        let file = self.dat.as_ref()?;
         let mut header = [0u8; RECORD_HEADER_LEN];
-        file.read_exact(&mut header).ok()?;
+        read_exact_at(file, &mut header, entry.offset).ok()?;
         let magic = u32::from_le_bytes(header[0..4].try_into().ok()?);
         if magic != RECORD_MAGIC {
             return None;
@@ -195,7 +232,7 @@ impl ContentStore {
             return None;
         }
         let mut comp = vec![0u8; comp_len as usize];
-        file.read_exact(&mut comp).ok()?;
+        read_exact_at(file, &mut comp, entry.offset + RECORD_HEADER_LEN as u64).ok()?;
         let raw = zstd::stream::decode_all(&comp[..]).ok()?;
         if raw.len() as u64 != raw_len {
             return None;
@@ -227,11 +264,7 @@ impl ContentStore {
         }
         let entries = load_index_map(dir);
         let entry = *entries.get(&hash)?;
-        let store = Self {
-            dir: dir.to_path_buf(),
-            entries,
-            cache: Mutex::new(CacheState::new()),
-        };
+        let store = Self::from_entries(dir, entries);
         store.read_entry(entry)
     }
 }
