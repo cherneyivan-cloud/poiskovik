@@ -268,6 +268,12 @@ enum Command {
         #[arg(long)]
         backup_dir: String,
     },
+    /// Компактизация docs_meta/containers в GDDMETA2 с бэкапом (без content store).
+    CompactMeta {
+        /// Каталог вне индекса для бэкапа изменяемых файлов метаданных и курсора скана.
+        #[arg(long)]
+        backup_dir: String,
+    },
     /// Почта Outlook из PST/OST: показать или импортировать в индекс.
     Pst {
         /// Путь к .pst/.ost.
@@ -819,6 +825,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => run_rollback_v5(&dir, &backup_dir, &failed_dir),
         Command::Autostart { action } => run_autostart(&action, &dir),
         Command::Optimize { backup_dir } => run_optimize(&dir, &backup_dir),
+        Command::CompactMeta { backup_dir } => run_compact_meta(&dir, &backup_dir),
         Command::Pst {
             file,
             limit,

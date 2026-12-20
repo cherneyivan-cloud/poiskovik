@@ -1042,3 +1042,137 @@ fn v5_external_content_store_migration_promote_and_rollback() {
     ));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn streaming_resume_skips_cursor_prefix_and_keeps_unchanged_meta() {
+    let base = temp_dir("resume_cursor");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    std::fs::create_dir_all(&corpus).unwrap();
+    for i in 0..40 {
+        std::fs::write(
+            corpus.join(format!("doc{i:02}.txt")),
+            format!("resume cursor marker doc {i} unique text"),
+        )
+        .unwrap();
+    }
+    let roots = vec![corpus.to_string_lossy().into_owned()];
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = poiskovik::indexer::ScanProgress::default();
+    poiskovik::indexer::streaming::index_folders_streaming(&index, &roots, &progress, &cancel)
+        .unwrap();
+    let first = poiskovik::storage::load_docs_meta(&index);
+    assert_eq!(first.len(), 40);
+    assert!(!index.join("scan_candidates.bin").exists());
+
+    // Имитируем прерванный скан после 32 из 40 файлов: список сохранён,
+    // курсор указывает на 32, часть счётчиков уже накоплена.
+    let mut files: Vec<PathBuf> = (0..40)
+        .map(|i| corpus.join(format!("doc{i:02}.txt")))
+        .collect();
+    files.sort();
+    poiskovik::storage::save_scan_list(&index, &roots, &files).unwrap();
+    let info =
+        poiskovik::storage::load_scan_list_info(&index, &roots, i64::MAX).expect("scan list info");
+    assert_eq!(info.files.len(), 40);
+    poiskovik::storage::save_scan_progress(
+        &index,
+        &poiskovik::storage::ScanProgressState {
+            version: poiskovik::storage::SCAN_PROGRESS_VERSION,
+            roots: roots.clone(),
+            saved_at_ms: info.saved_at_ms,
+            checksum: info.checksum,
+            files_count: 40,
+            cursor: 32,
+            processed_files: 32,
+            reused: 5,
+            appended: 0,
+            errors: 0,
+            current: None,
+            state: "paused".to_string(),
+            updated_at_ms: 1,
+        },
+    )
+    .unwrap();
+
+    let progress2 = poiskovik::indexer::ScanProgress::default();
+    let summary =
+        poiskovik::indexer::streaming::index_folders_streaming(&index, &roots, &progress2, &cancel)
+            .unwrap();
+    assert!(!summary.cancelled);
+    assert_eq!(summary.reused, 5 + 8, "курсор должен пропустить 32 файла");
+    assert_eq!(summary.processed_files, 40);
+    assert_eq!(summary.documents, 40);
+    assert!(
+        !index.join("poiskovik-scan-progress.json").exists(),
+        "после завершения курсор удалён"
+    );
+    assert!(!index.join("scan_candidates.bin").exists());
+    assert_eq!(poiskovik::storage::load_docs_meta(&index).len(), 40);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn streaming_cancel_compacts_meta_and_keeps_resume_state() {
+    let base = temp_dir("cancel_resume");
+    let corpus = base.join("corpus");
+    let index = base.join("index");
+    std::fs::create_dir_all(&corpus).unwrap();
+    for i in 0..3 {
+        std::fs::write(
+            corpus.join(format!("cancel{i}.txt")),
+            format!("cancel resume marker {i}"),
+        )
+        .unwrap();
+    }
+    let roots = vec![corpus.to_string_lossy().into_owned()];
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = poiskovik::indexer::ScanProgress::default();
+    poiskovik::indexer::streaming::index_folders_streaming(&index, &roots, &progress, &cancel)
+        .unwrap();
+    let mut files = vec![
+        corpus.join("cancel0.txt"),
+        corpus.join("cancel1.txt"),
+        corpus.join("cancel2.txt"),
+    ];
+    files.sort();
+    poiskovik::storage::save_scan_list(&index, &roots, &files).unwrap();
+
+    // Отменяем до обработки первого чанка: ветка cancel должна оставить
+    // список и курсор, но свернуть docs_meta.log в компактный docs_meta.bin.
+    let cancel_now = std::sync::atomic::AtomicBool::new(true);
+    let progress2 = poiskovik::indexer::ScanProgress::default();
+    let summary = poiskovik::indexer::streaming::index_folders_streaming(
+        &index,
+        &roots,
+        &progress2,
+        &cancel_now,
+    )
+    .unwrap();
+    assert!(summary.cancelled);
+    assert_eq!(summary.processed_files, 0);
+    assert!(
+        index.join("scan_candidates.bin").exists(),
+        "список сохранён"
+    );
+    let state = poiskovik::storage::load_scan_progress(&index).expect("курсор сохранён");
+    assert_eq!(state.state, "paused");
+    assert_eq!(state.cursor, 0);
+    assert_eq!(state.files_count, 3);
+    assert!(
+        !index.join("docs_meta.log").exists(),
+        "docs_meta.log должен быть скомпактизирован при отмене"
+    );
+    assert_eq!(poiskovik::storage::load_docs_meta(&index).len(), 3);
+
+    // Компактизация по требованию сохраняет курсор/список и делает бэкап.
+    let backup = base.join("compact-backup");
+    let report = poiskovik::storage::compact_meta(&index, &backup).unwrap();
+    assert_eq!(report.documents, 3);
+    assert!(backup.join("docs_meta.bin").exists());
+    assert!(backup.join("scan_candidates.bin").exists());
+    assert!(backup.join("poiskovik-scan-progress.json").exists());
+    assert!(poiskovik::storage::load_scan_progress(&index).is_some());
+    assert!(poiskovik::storage::load_scan_list_info(&index, &roots, i64::MAX).is_some());
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -149,6 +149,7 @@ struct TraySetup {
     menu_search: Option<tray_icon::menu::MenuId>,
     menu_reload: Option<tray_icon::menu::MenuId>,
     menu_settings: Option<tray_icon::menu::MenuId>,
+    menu_toggle_index: Option<tray_icon::menu::MenuId>,
     menu_quit: Option<tray_icon::menu::MenuId>,
     tray_rx: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
     menu_rx: std::sync::mpsc::Receiver<tray_icon::menu::MenuEvent>,
@@ -215,6 +216,10 @@ struct App {
     idle_checked: Option<std::time::Instant>,
     /// Автообновление индекса при простое (из настроек).
     auto_index: bool,
+    /// Приостанавливать скан при активности пользователя (по умолчанию false).
+    pause_on_active: bool,
+    /// Одноразовый запрос фокуса OS-окна (не повторять каждый кадр).
+    os_focus_pending: bool,
     /// Расширенный синтаксис запроса (И/ИЛИ/НЕ, кавычки, операторы).
     advanced_query: bool,
     /// Показать окно информации об индексе.
@@ -248,7 +253,6 @@ struct App {
     /// Окно уже отцентровано.
     centered: bool,
     /// Было ли окно в фокусе на прошлом кадре (для скрытия при потере фокуса).
-    was_focused: bool,
     /// Эффект стекла (acrylic blur) уже применён к окну.
     glass_ready: bool,
     /// Поиск отложен (debounce при вводе).
@@ -268,6 +272,7 @@ struct App {
     menu_search: Option<tray_icon::menu::MenuId>,
     menu_reload: Option<tray_icon::menu::MenuId>,
     menu_settings: Option<tray_icon::menu::MenuId>,
+    menu_toggle_index: Option<tray_icon::menu::MenuId>,
     menu_quit: Option<tray_icon::menu::MenuId>,
     tray_rx: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
     menu_rx: std::sync::mpsc::Receiver<tray_icon::menu::MenuEvent>,
@@ -332,6 +337,8 @@ impl App {
             idle_indexed: false,
             idle_checked: None,
             auto_index: settings.auto_index,
+            pause_on_active: settings.pause_on_active,
+            os_focus_pending: true,
             advanced_query: settings.advanced_query,
             show_info: false,
             update: None,
@@ -348,7 +355,6 @@ impl App {
             selected: 0,
             scroll_to_selected: false,
             centered: false,
-            was_focused: false,
             glass_ready: false,
             pending_search: false,
             last_edit: None,
@@ -363,6 +369,7 @@ impl App {
             menu_search: setup.menu_search,
             menu_reload: setup.menu_reload,
             menu_settings: setup.menu_settings,
+            menu_toggle_index: setup.menu_toggle_index,
             menu_quit: setup.menu_quit,
             tray_rx: setup.tray_rx,
             menu_rx: setup.menu_rx,
@@ -424,6 +431,14 @@ impl App {
         }
         self.pending_roots = Some(active);
         self.sync_sleep_guard();
+        if !self.pause_on_active {
+            // Режим по умолчанию: индексация в фоне стартует сразу и не
+            // отменяется при активности пользователя.
+            if let Some(roots) = self.pending_roots.take() {
+                self.begin_index(roots);
+            }
+            return;
+        }
         match idle_seconds() {
             Some(idle) if idle >= idle_threshold_secs() => {
                 if let Some(roots) = self.pending_roots.take() {
@@ -754,7 +769,7 @@ impl App {
         if idle < active_threshold_secs() {
             self.idle_indexed = false;
             // Пользователь работает — останавливаем текущую индексацию (пауза).
-            if self.indexing && !self.pause_requested && !self.forced {
+            if self.pause_on_active && self.indexing && !self.pause_requested && !self.forced {
                 self.pause_requested = true;
                 self.pending_roots = Some(storage::load_settings(&storage::index_dir()).roots);
                 self.sync_sleep_guard();
@@ -820,21 +835,6 @@ impl App {
     }
 
     /// Скрывает окно (Esc / потеря фокуса). На Windows — через тот же путь, что хоткей.
-    fn hide_window(&mut self, ctx: &egui::Context) {
-        #[cfg(windows)]
-        {
-            let _ = ctx;
-            blocking_hook::toggle_os_window();
-        }
-        #[cfg(not(windows))]
-        {
-            if self.visible {
-                self.visible = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
-        }
-    }
-
     /// Принудительно скрывает окно (Esc): не зависит от текущего флага видимости.
     fn close_window(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
@@ -1253,6 +1253,12 @@ impl App {
             } else if Some(&event.id) == self.menu_settings.as_ref() {
                 self.show_window_from_tray(ctx);
                 self.open_settings();
+            } else if Some(&event.id) == self.menu_toggle_index.as_ref() {
+                if self.indexing {
+                    self.user_cancel_index();
+                } else {
+                    self.force_index();
+                }
             } else if Some(&event.id) == self.menu_quit.as_ref() {
                 // Выход из трея завершает процесс сразу: окно может быть скрыто,
                 // и `ViewportCommand::Close` для скрытого окна не доходит до winit.
@@ -1266,6 +1272,7 @@ impl App {
         let settings = storage::load_settings(&storage::index_dir());
         self.settings_text = storage::dedupe_roots(&settings.roots).join("\n");
         self.disabled_roots = storage::dedupe_roots(&settings.disabled_roots);
+        self.pause_on_active = settings.pause_on_active;
         self.show_info = false;
         self.show_settings = true;
     }
@@ -1533,7 +1540,14 @@ fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
     let reload_item = tray_icon::menu::MenuItem::new("Обновить индекс", true, None);
     let settings_item = tray_icon::menu::MenuItem::new("Настройки…", true, None);
     let quit_item = tray_icon::menu::MenuItem::new("Выход", true, None);
-    let _ = menu.append_items(&[&search_item, &reload_item, &settings_item, &quit_item]);
+    let toggle_item = tray_icon::menu::MenuItem::new("Пауза / Продолжить индексацию", true, None);
+    let _ = menu.append_items(&[
+        &search_item,
+        &toggle_item,
+        &reload_item,
+        &settings_item,
+        &quit_item,
+    ]);
 
     let want_tray = !tray_disabled(std::env::var_os("GDESKTOP_NO_TRAY").as_deref());
     let tray = if want_tray && tray_icon_owner_available() {
@@ -1563,6 +1577,7 @@ fn setup_hotkeys_and_tray(cc: &eframe::CreationContext<'_>) -> TraySetup {
         menu_search: Some(search_item.id().clone()),
         menu_reload: Some(reload_item.id().clone()),
         menu_settings: Some(settings_item.id().clone()),
+        menu_toggle_index: Some(toggle_item.id().clone()),
         menu_quit: Some(quit_item.id().clone()),
         tray_rx,
         menu_rx,

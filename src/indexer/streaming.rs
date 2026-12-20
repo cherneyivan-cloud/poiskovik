@@ -19,6 +19,18 @@ use crate::storage;
 
 /// Список файлов прерванного скана считаем свежим сутки.
 pub const SCAN_LIST_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// После этого объёма `docs_meta.log` журнал сворачивается в GDDMETA2
+/// прямо во время длинного скана, не дожидаясь его окончания.
+const META_LOG_COMPACT_BYTES: u64 = 64 * 1024 * 1024;
+/// Как часто сохранять курсор, когда в текущем батче нет новых документов.
+const PROGRESS_SAVE_SECS: u64 = 15;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// Итог потокового прохода индексации.
 #[derive(Debug, Default, Clone)]
@@ -148,8 +160,10 @@ pub fn index_folders_streaming_preserving(
 
     let mut crawl_skipped = 0u64;
     let mut crawl_capped = false;
-    let mut files = match storage::load_scan_list(dir, roots, SCAN_LIST_MAX_AGE_MS) {
-        Some(files) => files,
+    // Незавершённый скан хранит свой список бессрочно (до полного завершения
+    // или смены корней): 24-часовой TTL больше не теряет прогресс.
+    let scan_info = match storage::load_scan_list_info(dir, roots, i64::MAX) {
+        Some(info) => info,
         None => {
             let crawl = indexer::crawl_candidates(&config, progress, Some(cancel));
             if crawl.cancelled {
@@ -165,9 +179,17 @@ pub fn index_folders_streaming_preserving(
             if let Err(e) = storage::save_scan_list(dir, roots, &crawl.files) {
                 eprintln!("не удалось сохранить список файлов скана: {e}");
             }
-            crawl.files
+            let info = storage::load_scan_list_info(dir, roots, i64::MAX);
+            storage::ScanListInfo {
+                saved_at_ms: info.as_ref().map(|i| i.saved_at_ms).unwrap_or(0),
+                checksum: info.as_ref().map(|i| i.checksum).unwrap_or(0),
+                files: crawl.files,
+            }
         }
     };
+    let scan_saved_at_ms = scan_info.saved_at_ms;
+    let scan_checksum = scan_info.checksum;
+    let mut files = scan_info.files;
     // Если выключенная папка вложена в активный корень (или наоборот, внутри
     // выключенного родителя включён дочерний корень) — не обновляем файлы,
     // которые по самой специфичной настройке относятся к выключенному корню.
@@ -179,7 +201,32 @@ pub fn index_folders_streaming_preserving(
     }
     let files = files;
     let total = files.len() as u64;
+
+    // Курсор прошлого запуска валиден только для того же списка и корней.
+    let mut start_cursor = 0usize;
+    let mut reused = 0u64;
+    let mut errors = 0u64;
+    let mut appended = 0u64;
+    if let Some(p) = storage::load_scan_progress(dir)
+        && p.roots == roots
+        && scan_saved_at_ms != 0
+        && p.saved_at_ms == scan_saved_at_ms
+        && p.checksum == scan_checksum
+        && p.files_count == total
+        && p.cursor <= total
+    {
+        start_cursor = p.cursor as usize;
+        reused = p.reused;
+        errors = p.errors;
+        appended = p.appended;
+        eprintln!(
+            "streaming: продолжаю скан с курсора {}/{} файлов (reused={}, appended={})",
+            start_cursor, total, reused, appended
+        );
+    }
+    let start_cursor = start_cursor.min(files.len());
     progress.set_total_and_reset(total);
+    progress.set_initial_done(start_cursor as u64, reused);
 
     let budget = indexer::ContentBudget::new(indexer::default_content_budget());
     // Ограничитель одновременного разбора крупных файлов (память).
@@ -208,16 +255,41 @@ pub fn index_folders_streaming_preserving(
     const COMMIT_SECS: u64 = 15;
 
     let mut next_id: u64 = 0;
-    let mut reused = 0u64;
-    let mut errors = 0u64;
-    let mut appended = 0u64;
     let mut pending_meta: Vec<storage::DocMeta> = Vec::new();
     let mut pending_containers: Vec<(String, storage::ContainerInfo)> = Vec::new();
     let mut parsed_containers: HashSet<String> = HashSet::new();
     let mut new_inner_keys: HashSet<String> = HashSet::new();
     let mut since_commit: usize = 0;
     let mut last_commit = Instant::now();
+    let mut last_progress = Instant::now();
     let mut cancelled = false;
+
+    let save_progress = |cursor: usize,
+                         processed_files: u64,
+                         reused: u64,
+                         appended: u64,
+                         errors: u64,
+                         current: Option<String>,
+                         state: &str|
+     -> Result<(), String> {
+        let progress_state = storage::ScanProgressState {
+            version: storage::SCAN_PROGRESS_VERSION,
+            roots: roots.to_vec(),
+            saved_at_ms: scan_saved_at_ms,
+            checksum: scan_checksum,
+            files_count: total,
+            cursor: cursor as u64,
+            processed_files,
+            reused,
+            appended,
+            errors,
+            current,
+            state: state.to_string(),
+            updated_at_ms: now_ms(),
+        };
+        storage::save_scan_progress(dir, &progress_state)
+            .map_err(|e| format!("не удалось сохранить курсор скана: {e}"))
+    };
 
     let flush = |writer: &mut StreamWriter,
                  meta: &mut storage::DocInfoMap,
@@ -244,15 +316,39 @@ pub fn index_folders_streaming_preserving(
                 containers.insert(path, info);
             }
         }
+        // Долгий скан может идти часами: не копим сотни мегабайт
+        // docs_meta.log до финала, а периодически сворачиваем его в GDDMETA2.
+        let meta_log_bytes = std::fs::metadata(dir.join("docs_meta.log"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if meta_log_bytes >= META_LOG_COMPACT_BYTES {
+            storage::save_docs_meta(dir, meta)
+                .map_err(|e| format!("не удалось компактизировать метаданные: {e}"))?;
+            storage::save_containers(dir, containers)
+                .map_err(|e| format!("не удалось сохранить контейнеры: {e}"))?;
+        }
         let _ = storage::update_index_summary(dir, meta.len(), bytes);
         Ok(())
     };
 
-    for chunk in files.chunks(CHUNK) {
+    save_progress(
+        start_cursor,
+        start_cursor as u64,
+        reused,
+        appended,
+        errors,
+        progress.current(),
+        "indexing",
+    )?;
+
+    let mut offset = start_cursor;
+    while offset < files.len() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
+        let end = (offset + CHUNK).min(files.len());
+        let chunk = &files[offset..end];
         let base_id = next_id;
         let meta_ref = &meta;
         let containers_ref = &containers;
@@ -264,16 +360,9 @@ pub fn index_folders_streaming_preserving(
                 .par_iter()
                 .enumerate()
                 .map(|(offset, path)| {
-                    if cancel.load(Ordering::Relaxed) {
-                        progress.bump_done();
-                        return (
-                            path.clone(),
-                            Ok(indexer::StreamFile::Parsed {
-                                docs: Vec::new(),
-                                container: None,
-                            }),
-                        );
-                    }
+                    // Чанк (32 файла) обрабатываем целиком, чтобы курсор
+                    // сдвигался только за полностью обработанный префикс;
+                    // отмена проверяется между чанками.
                     progress.set_current(path);
                     let result = indexer::stream_file(
                         path,
@@ -335,6 +424,11 @@ pub fn index_folders_streaming_preserving(
                 Err(_) => errors += 1,
             }
         }
+        offset = end;
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         if since_commit >= COMMIT_DOCS
             || (since_commit > 0 && last_commit.elapsed() >= Duration::from_secs(COMMIT_SECS))
         {
@@ -348,12 +442,39 @@ pub fn index_folders_streaming_preserving(
             )?;
             since_commit = 0;
             last_commit = Instant::now();
+            save_progress(
+                offset,
+                offset as u64,
+                reused,
+                appended,
+                errors,
+                progress.current(),
+                "indexing",
+            )?;
+            last_progress = Instant::now();
+        } else if since_commit == 0
+            && pending_meta.is_empty()
+            && pending_containers.is_empty()
+            && last_progress.elapsed() >= Duration::from_secs(PROGRESS_SAVE_SECS)
+        {
+            // В этом батче только неизменённые/ошибочные файлы — фиксировать
+            // курсор безопасно без commit.
+            save_progress(
+                offset,
+                offset as u64,
+                reused,
+                appended,
+                errors,
+                progress.current(),
+                "indexing",
+            )?;
+            last_progress = Instant::now();
         }
     }
 
     if cancelled {
-        // Прерывание: всё проиндексированное уже зафиксировано, список файлов
-        // остаётся для продолжения со следующего запуска.
+        // Прерывание/пауза: фиксируем всё проиндексированное, сворачиваем
+        // метаданные в компактный GDDMETA2 и сохраняем курсор для resume.
         flush(
             &mut writer,
             &mut meta,
@@ -362,7 +483,22 @@ pub fn index_folders_streaming_preserving(
             &mut pending_containers,
             index_bytes,
         )?;
-        let _ = storage::save_dups(dir, &meta);
+        storage::save_docs_meta(dir, &meta)
+            .map_err(|e| format!("не удалось сохранить метаданные: {e}"))?;
+        storage::save_containers(dir, &containers)
+            .map_err(|e| format!("не удалось сохранить контейнеры: {e}"))?;
+        let summary_bytes = dir_size(&dir.join("tantivy"));
+        storage::update_index_summary(dir, meta.len(), summary_bytes)
+            .map_err(|e| format!("не удалось сохранить сводку: {e}"))?;
+        save_progress(
+            offset,
+            offset as u64,
+            reused,
+            appended,
+            errors,
+            progress.current(),
+            "paused",
+        )?;
         return Ok(StreamIndexSummary {
             documents: meta.len(),
             files_found: total + crawl_skipped,
@@ -373,7 +509,7 @@ pub fn index_folders_streaming_preserving(
             cancelled: true,
             crawl_cancelled: false,
             total_files: total,
-            processed_files: progress.done(),
+            processed_files: offset as u64,
             content_budget_exhausted: budget.remaining() == 0,
             documents_capped: crawl_capped,
         });

@@ -86,6 +86,10 @@ fn legacy_settings_default_auto_index_on() {
     let settings = load_settings(&dir);
     assert_eq!(settings.roots, vec!["C:\\a".to_string()]);
     assert!(settings.auto_index);
+    assert!(
+        !settings.pause_on_active,
+        "фоновая индексация по умолчанию не должна отменяться при активности"
+    );
     assert!(settings.prevent_sleep);
     assert!(settings.autostart, "автозапуск по умолчанию включён");
     let _ = fs::remove_dir_all(&dir);
@@ -524,6 +528,7 @@ fn settings_roundtrip_and_roots_precedence() {
     let settings = Settings {
         roots: vec!["C:\\a".into(), "C:\\b".into()],
         auto_index: true,
+        pause_on_active: false,
         dark_theme: false,
         advanced_query: true,
         prevent_sleep: true,

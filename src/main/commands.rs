@@ -508,6 +508,21 @@ pub(super) fn run_history(
 /// Этап V1 плана снижения размера кеша: бэкап легаси-файлов, перепаковка
 /// `docs_meta` в сжатый GDDMETA2, удаление устаревших служебных файлов и GC
 /// сиротских сегментов Tantivy. Индекс должен быть не занят другим процессом.
+pub(super) fn run_compact_meta(
+    dir: &std::path::Path,
+    backup_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rep = storage::compact_meta(dir, std::path::Path::new(backup_dir))?;
+    println!(
+        "Метаданные скомпактизированы: {} документов; {:.2} МиБ -> {:.2} МиБ; бэкап: {}",
+        rep.documents,
+        rep.bytes_before as f64 / (1024.0 * 1024.0),
+        rep.bytes_after as f64 / (1024.0 * 1024.0),
+        rep.backup_dir.display()
+    );
+    Ok(())
+}
+
 pub(super) fn run_optimize(
     dir: &std::path::Path,
     backup_dir: &str,

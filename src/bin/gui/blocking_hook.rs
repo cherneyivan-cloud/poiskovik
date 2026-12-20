@@ -154,6 +154,11 @@ pub fn take_focus_request() -> bool {
     FOCUS_PENDING.swap(false, Ordering::SeqCst)
 }
 
+/// Текущая видимость OS-окна (для остановки перерисовки скрытого окна).
+pub fn is_os_window_visible() -> bool {
+    OS_VISIBLE.load(Ordering::SeqCst)
+}
+
 /// Показать и поднять на передний план уже открытое окно при повторном
 /// запуске программы (второй экземпляр не создаётся).
 pub fn show_existing_window() {

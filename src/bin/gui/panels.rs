@@ -633,6 +633,20 @@ impl App {
                     .on_hover_text(
                         "Снимите галочку, чтобы полностью выключить обновление папок (и слежение, и автоиндексацию). Сохраняется кнопкой «Сохранить».",
                     );
+                    ui.add_space(4.0);
+                    let pause_on_active = ui
+                        .checkbox(
+                            &mut self.pause_on_active,
+                            "Приостанавливать индексацию, когда вы работаете (возобновлять на простое)",
+                        )
+                        .on_hover_text(
+                            "По умолчанию индексация идёт в фоне и не отменяется при активности. Включите, чтобы останавливать скан при вводе и продолжать после 10 минут простоя.",
+                        );
+                    if pause_on_active.changed() {
+                        let mut settings = storage::load_settings(&index_dir);
+                        settings.pause_on_active = self.pause_on_active;
+                        let _ = storage::save_settings(&index_dir, &settings);
+                    }
                     let advanced = ui
                         .checkbox(
                             &mut self.advanced_query,
@@ -671,6 +685,7 @@ impl App {
                                 let mut settings = storage::load_settings(&index_dir);
                                 settings.roots = roots.clone();
                                 settings.auto_index = self.auto_index;
+                                settings.pause_on_active = self.pause_on_active;
                                 settings.advanced_query = self.advanced_query;
                                 settings.prevent_sleep = self.prevent_sleep;
                                 settings.autostart = self.autostart;
@@ -697,6 +712,7 @@ impl App {
                                 let mut settings = storage::load_settings(&index_dir);
                                 settings.roots = roots.clone();
                                 settings.auto_index = self.auto_index;
+                                settings.pause_on_active = self.pause_on_active;
                                 settings.advanced_query = self.advanced_query;
                                 settings.prevent_sleep = self.prevent_sleep;
                                 settings.autostart = self.autostart;

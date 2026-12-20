@@ -637,6 +637,14 @@ impl ScanProgress {
         self.reused.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Восстанавливает прогресс после resume с чекпоинта: уже пройденный
+    /// префикс списка считается обработанным без повторного чтения файлов.
+    pub fn set_initial_done(&self, done: u64, reused: u64) {
+        self.done.store(done, std::sync::atomic::Ordering::Relaxed);
+        self.reused
+            .store(reused, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Увеличивает счётчик обработанных файлов на 1.
     pub fn bump_done(&self) {
         self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

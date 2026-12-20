@@ -44,6 +44,10 @@ const SCAN_LIST_META: &str = "scan_candidates.json";
 /// Сжатый бинарный список кандидатов с magic/контрольной суммой (V1).
 const SCAN_LIST_BIN: &str = "scan_candidates.bin";
 const SCAN_LIST_MAGIC: [u8; 8] = *b"GDSCAN02";
+/// Состояние курсора незавершённого потокового скана (resume без прохода
+/// списка с начала). Удаляется при полном завершении вместе со списком.
+const SCAN_PROGRESS_FILE: &str = "poiskovik-scan-progress.json";
+pub const SCAN_PROGRESS_VERSION: u32 = 1;
 /// Журнал документов незавершённого скана (дописывается по ходу разбора).
 const JOURNAL_FILE: &str = "scan_journal.bin";
 /// Замок записи индекса (межпроцессная блокировка).
@@ -467,6 +471,66 @@ fn dir_total_bytes(dir: &Path) -> u64 {
     total
 }
 
+/// Отчёт лёгкой компактизации метаданных без пересборки content store.
+#[derive(Debug, Clone)]
+pub struct CompactMetaReport {
+    pub documents: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub backup_dir: PathBuf,
+}
+
+/// Компактизирует `docs_meta.log/.ops` и `docs_containers.log` в бинарные
+/// GDDMETA2-файлы с бэкапом изменяемых файлов, не трогая content store и
+/// сохранённый курсор незавершённого скана. Требует остановленного писателя.
+pub fn compact_meta(dir: &Path, backup_dir: &Path) -> Result<CompactMetaReport, String> {
+    if backup_dir == dir || backup_dir.starts_with(dir) {
+        return Err("каталог бэкапа должен быть вне каталога индекса".to_string());
+    }
+    if !dir.join("tantivy").join("meta.json").exists() {
+        return Err("Tantivy-индекс не найден".to_string());
+    }
+    let _lock = IndexLock::try_acquire(dir)
+        .map_err(|e| format!("не удалось проверить блокировку индекса: {e}"))?
+        .ok_or("индекс занят другим процессом (GUI/watch) — остановите его")?;
+    if crate::search::tantivy_engine::TantivyEngine::open(dir).is_none() {
+        return Err("Tantivy-индекс не открывается — компактизация отменена".to_string());
+    }
+    fs::create_dir_all(backup_dir).map_err(|e| format!("бэкап-каталог: {e}"))?;
+    for name in [
+        "docs_meta.bin",
+        "docs_meta.log",
+        "docs_meta.ops",
+        "docs_dups.bin",
+        "docs_containers.bin",
+        "docs_containers.log",
+        "scan_candidates.bin",
+        "poiskovik-scan-progress.json",
+    ] {
+        let src = dir.join(name);
+        if src.exists() {
+            fs::copy(&src, backup_dir.join(name)).map_err(|e| format!("бэкап {name}: {e}"))?;
+        }
+    }
+    let bytes_before = dir_total_bytes(dir);
+    let meta = load_docs_meta(dir);
+    let containers = load_containers(dir);
+    save_docs_meta(dir, &meta).map_err(|e| format!("docs_meta: {e}"))?;
+    save_containers(dir, &containers).map_err(|e| format!("docs_containers: {e}"))?;
+    let tantivy_bytes = dir_total_bytes(&dir.join("tantivy"));
+    update_index_summary(dir, meta.len(), tantivy_bytes).map_err(|e| format!("meta.json: {e}"))?;
+    if crate::search::tantivy_engine::TantivyEngine::open(dir).is_none() {
+        return Err("индекс не открылся после компактизации".to_string());
+    }
+    let bytes_after = dir_total_bytes(dir);
+    Ok(CompactMetaReport {
+        documents: meta.len(),
+        bytes_before,
+        bytes_after,
+        backup_dir: backup_dir.to_path_buf(),
+    })
+}
+
 /// Этап V1: с бэкапом убрать легаси-файлы, перепаковать `docs_meta` в
 /// сжатый GDDMETA2 и выполнить GC Tantivy. Требует остановленного писателя
 /// (проверяет `IndexLock`) и открывающегося Tantivy-индекса.
@@ -688,6 +752,7 @@ fn build_candidate_ex(
         "settings.json",
         "roots.json",
         "scan_candidates.bin",
+        "poiskovik-scan-progress.json",
         "scan_journal.bin",
         "dwg_skipped.log",
         "pdf_skipped.log",
@@ -820,6 +885,78 @@ struct ScanListMeta {
     files: u64,
 }
 
+/// Список файлов незавершённого скана вместе с его идентификатором
+/// (время сохранения + checksum содержимого). По идентификатору проверяется
+/// актуальность сохранённого курсора прогресса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanListInfo {
+    pub files: Vec<PathBuf>,
+    pub saved_at_ms: i64,
+    pub checksum: u64,
+}
+
+/// Состояние курсора потокового скана. Обновляется после commit/flush;
+/// при совпадении roots/saved_at/checksum/files_count скан продолжается с
+/// `cursor`, не перепроверяя уже пройденный префикс списка.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanProgressState {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub saved_at_ms: i64,
+    #[serde(default)]
+    pub checksum: u64,
+    #[serde(default)]
+    pub files_count: u64,
+    #[serde(default)]
+    pub cursor: u64,
+    #[serde(default)]
+    pub processed_files: u64,
+    #[serde(default)]
+    pub reused: u64,
+    #[serde(default)]
+    pub appended: u64,
+    #[serde(default)]
+    pub errors: u64,
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Читает сохранённый курсор незавершённого скана (None при отсутствии/повреждении).
+pub fn load_scan_progress(dir: &Path) -> Option<ScanProgressState> {
+    let bytes = fs::read(dir.join(SCAN_PROGRESS_FILE)).ok()?;
+    let state: ScanProgressState = serde_json::from_slice(&bytes).ok()?;
+    (state.version == SCAN_PROGRESS_VERSION).then_some(state)
+}
+
+/// Атомарно сохраняет курсор незавершённого скана.
+pub fn save_scan_progress(dir: &Path, state: &ScanProgressState) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = tmp_path(dir, SCAN_PROGRESS_FILE);
+    let payload =
+        serde_json::to_vec(state).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    {
+        let file = File::create(&tmp)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(&payload)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+    }
+    fs::rename(&tmp, dir.join(SCAN_PROGRESS_FILE))?;
+    Ok(())
+}
+
+/// Удаляет курсор незавершённого скана.
+pub fn clear_scan_progress(dir: &Path) {
+    let _ = fs::remove_file(dir.join(SCAN_PROGRESS_FILE));
+}
+
 /// Сравнивает корни без учёта регистра и хвостовых разделителей.
 fn same_roots(a: &[String], b: &[String]) -> bool {
     fn norm(s: &str) -> String {
@@ -895,7 +1032,7 @@ pub fn save_scan_list(dir: &Path, roots: &[String], files: &[PathBuf]) -> io::Re
 
 /// Читает сжатый список GDSCAN02; повреждение или несовпадение checksum/корней
 /// возвращает `None` (будет выполнен свежий обход).
-fn load_scan_list_bin(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
+fn load_scan_list_bin_info(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<ScanListInfo> {
     let file = fs::File::open(dir.join(SCAN_LIST_BIN)).ok()?;
     let mut reader = BufReader::new(file);
     let mut magic = [0u8; 8];
@@ -923,7 +1060,9 @@ fn load_scan_list_bin(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<V
         reader.read_exact(&mut buf).ok()?;
         stored_roots.push(String::from_utf8(buf).ok()?);
     }
-    if !same_roots(&stored_roots, roots) || now_ms() - saved_at_ms > max_age_ms {
+    if !same_roots(&stored_roots, roots)
+        || (max_age_ms != i64::MAX && now_ms() - saved_at_ms > max_age_ms)
+    {
         return None;
     }
     let mut count_bytes = [0u8; 8];
@@ -952,14 +1091,24 @@ fn load_scan_list_bin(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<V
     if hash != expected_checksum {
         return None;
     }
-    Some(files)
+    Some(ScanListInfo {
+        files,
+        saved_at_ms,
+        checksum: expected_checksum,
+    })
 }
 
 /// Старый текстовый список — чтение существующих индексов до миграции.
-fn load_scan_list_legacy(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
+fn load_scan_list_legacy_info(
+    dir: &Path,
+    roots: &[String],
+    max_age_ms: i64,
+) -> Option<ScanListInfo> {
     let bytes = fs::read(dir.join(SCAN_LIST_META)).ok()?;
     let meta: ScanListMeta = serde_json::from_slice(&bytes).ok()?;
-    if !same_roots(&meta.roots, roots) || now_ms() - meta.saved_at_ms > max_age_ms {
+    if !same_roots(&meta.roots, roots)
+        || (max_age_ms != i64::MAX && now_ms() - meta.saved_at_ms > max_age_ms)
+    {
         return None;
     }
     let file = fs::File::open(dir.join(SCAN_LIST_FILE)).ok()?;
@@ -971,17 +1120,27 @@ fn load_scan_list_legacy(dir: &Path, roots: &[String], max_age_ms: i64) -> Optio
     if files.is_empty() && meta.files > 0 {
         return None;
     }
-    Some(files)
+    Some(ScanListInfo {
+        files,
+        saved_at_ms: meta.saved_at_ms,
+        checksum: 0,
+    })
+}
+
+/// Читает список файлов незавершённого скана вместе с идентификатором
+/// (новый GDSCAN02, иначе legacy-текст). `max_age_ms == i64::MAX` — без TTL.
+pub fn load_scan_list_info(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<ScanListInfo> {
+    if dir.join(SCAN_LIST_BIN).exists() {
+        load_scan_list_bin_info(dir, roots, max_age_ms)
+    } else {
+        load_scan_list_legacy_info(dir, roots, max_age_ms)
+    }
 }
 
 /// Читает список файлов незавершённого скана: новый сжатый GDSCAN02, иначе
 /// старый текстовый. Только для тех же корней и не старше `max_age_ms`.
 pub fn load_scan_list(dir: &Path, roots: &[String], max_age_ms: i64) -> Option<Vec<PathBuf>> {
-    if dir.join(SCAN_LIST_BIN).exists() {
-        load_scan_list_bin(dir, roots, max_age_ms)
-    } else {
-        load_scan_list_legacy(dir, roots, max_age_ms)
-    }
+    load_scan_list_info(dir, roots, max_age_ms).map(|info| info.files)
 }
 
 /// Удаляет список после полностью завершённого скана (все форматы).
@@ -989,6 +1148,7 @@ pub fn clear_scan_list(dir: &Path) {
     let _ = fs::remove_file(dir.join(SCAN_LIST_BIN));
     let _ = fs::remove_file(dir.join(SCAN_LIST_FILE));
     let _ = fs::remove_file(dir.join(SCAN_LIST_META));
+    clear_scan_progress(dir);
 }
 
 /// Дописывает документы в журнал незавершённого скана.

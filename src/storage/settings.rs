@@ -23,6 +23,10 @@ pub struct Settings {
     /// Обновлять индекс автоматически при простое машины (GUI). По умолчанию — да.
     #[serde(default = "default_true")]
     pub auto_index: bool,
+    /// Приостанавливать идущую индексацию при активности пользователя.
+    /// По умолчанию выключено: скан идёт в фоне и не отменяется при работе.
+    #[serde(default)]
+    pub pause_on_active: bool,
     /// Тёмная тема интерфейса (GUI).
     #[serde(default)]
     pub dark_theme: bool,
@@ -50,6 +54,7 @@ impl Default for Settings {
         Self {
             roots: Vec::new(),
             auto_index: true,
+            pause_on_active: false,
             dark_theme: false,
             advanced_query: true,
             prevent_sleep: true,

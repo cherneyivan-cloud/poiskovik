@@ -13,11 +13,12 @@ impl eframe::App for App {
             self.show_settings = false;
             self.show_info = false;
             self.focus_query = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.os_focus_pending = true;
             ctx.request_repaint();
         }
-        if self.focus_query {
-            // Активируем окно и поле поиска после запуска/показа из трея.
+        // Фокус OS-окна запрашиваем однократно (раньше повторная отправка
+        // ViewportCommand::Focus каждый кадр крутила скрытое окно на 100% CPU).
+        if std::mem::take(&mut self.os_focus_pending) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // Esc всегда закрывает окно (в настройках — тоже), как в оригинальном GDS.
@@ -30,23 +31,28 @@ impl eframe::App for App {
             self.center_window(ctx);
             self.centered = true;
         }
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        if self.was_focused && !focused && !self.show_settings && !self.show_info {
-            self.hide_window(ctx);
-        }
-        self.was_focused = focused;
+        #[cfg(windows)]
+        let window_visible = blocking_hook::is_os_window_visible();
+        #[cfg(not(windows))]
+        let window_visible = self.visible;
 
-        // Живой прогресс индексации: обновляем строку статуса и просим перерисовку,
-        // пока скан идёт (иначе проценты «замирают»).
+        // Живой прогресс индексации: перерисовываем только видимое окно;
+        // скрытое окно не тратит CPU и не крутит 5 кадров/с в фоне.
         if self.indexing {
-            self.refresh_status();
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            // Во время индексации проверяем простой чаще: пользователь вернулся —
-            // индексацию надо приостановить.
-            if self
-                .idle_checked
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
-            {
+            if window_visible {
+                self.refresh_status();
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else if self.pause_on_active {
+                ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            }
+            // В режиме «пауза при работе» проверяем простой чаще; в фоновом
+            // режиме достаточно редкой проверки, чтобы не будить скрытое окно.
+            let check_every = if self.pause_on_active {
+                std::time::Duration::from_secs(2)
+            } else {
+                std::time::Duration::from_secs(30)
+            };
+            if self.idle_checked.is_none_or(|t| t.elapsed() >= check_every) {
                 self.idle_checked = Some(std::time::Instant::now());
                 self.check_idle_auto_index();
             }
@@ -61,6 +67,12 @@ impl eframe::App for App {
         // реально ждём простоя для автоиндексации/отложенного задания.
         if !self.indexing && (self.auto_index || self.pending_roots.is_some()) {
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        }
+
+        // Скрытое окно не рисуем (экономим CPU); состояние обновят события
+        // Job::Indexed/Job::IndexUpdated/wake_ui при показе из трея.
+        if !window_visible {
+            return;
         }
 
         self.handle_palette_keys(ctx);

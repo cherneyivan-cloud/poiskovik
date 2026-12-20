@@ -447,3 +447,25 @@ baseline).
 удаляется до периода наблюдения; откат — `poiskovik-cli --index-dir index
 rollback-v5 --backup-dir <backup> --failed-dir <failed>` при остановленных
 GUI/watcher/чтении индекса.
+
+### Стабилизация индексации после V5 (0.2.53)
+
+- После инцидента 20.12.2026 (незавершённый скан 4 981 306 путей: 1 713 089
+  документов, `scan_candidates.bin` и `docs_meta.log` 234 МБ; скрытый процесс
+  с 100% CPU UI-потока) реализован план из
+  `docs/poiskovik-incident-remediation.md`:
+  - `Settings.pause_on_active` (по умолчанию `false`): индексация идёт в
+    фоне и не отменяется при активности; режим паузы — явным чекбоксом;
+  - `poiskovik-scan-progress.json` (`ScanProgressState`) хранит курсор
+    скана и счётчики; resume пропускает уже обработанный префикс списка,
+    список незавершённого скана не истекает по 24-часовому TTL;
+  - при отмене/паузе/завершении `docs_meta` и `docs_containers`
+    компактизируются в GDDMETA2, дубли сохраняются; в долгом скане
+    `docs_meta.log` сворачивается при >64 МБ; добавлена CLI `compact-meta
+    --backup-dir` для безопасной компактизации без пересборки content store;
+  - убрано скрытие окна по потере фокуса и повторяющийся
+    `ViewportCommand::Focus`; скрытое окно не рисуется (0% CPU), в трее
+    добавлен пункт «Пауза / Продолжить индексацию».
+- Проверки: `streaming_resume_skips_cursor_prefix_and_keeps_unchanged_meta`,
+  `streaming_cancel_compacts_meta_and_keeps_resume_state` (включая
+  `compact_meta`); всего **336** тестов, clippy/fmt чисты.
