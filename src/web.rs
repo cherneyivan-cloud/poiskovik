@@ -658,8 +658,9 @@ function apply(){
  const pages=Math.max(1,Math.ceil(filtered.length/state.per));
  state.page=Math.min(Math.max(1,state.page),pages);
  const start=(state.page-1)*state.per,page=filtered.slice(start,start+state.per),visible=new Set(page);
+ const hitlist=$('#hitlist');
  hits.forEach(h=>{h.hidden=!visible.has(h);h.classList.remove('selected')});
- page.forEach(h=>h.classList.add('selected'));
+ page.forEach(h=>{h.classList.add('selected');if(hitlist)hitlist.appendChild(h)});
  const nf=$('#nofilter');
  if(nf){nf.hidden=!(hits.length>0&&filtered.length===0);if(!nf.hidden){nf.textContent=TRUNCATED?'Среди первых '+hits.length+' результатов нет подходящих под фильтры.':'Нет файлов, подходящих под фильтры.'}}
  const allLoaded=TOTAL<=hits.length;
