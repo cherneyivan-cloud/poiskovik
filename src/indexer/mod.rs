@@ -84,14 +84,14 @@ pub struct ScanConfig {
 impl ScanConfig {
     /// Конфигурация с набором пропусков по умолчанию.
     ///
-    /// В тестовом режиме Outlook (`GDESKTOP_OUTLOOK=1`) `pst`/`ost` убираются
-    /// из списка пропускаемых расширений; по умолчанию они не сканируются.
+    /// Outlook (PST/OST) индексируется по умолчанию; `GDESKTOP_OUTLOOK=0`
+    /// возвращает `pst`/`ost` в список пропускаемых расширений.
     pub fn with_defaults(roots: Vec<PathBuf>) -> Self {
         let mut skip_extensions: Vec<String> = DEFAULT_SKIP_EXTENSIONS
             .iter()
             .map(|s| s.to_string())
             .collect();
-        if pst::outlook_test_mode() {
+        if pst::outlook_index_enabled() {
             skip_extensions
                 .retain(|e| !e.eq_ignore_ascii_case("pst") && !e.eq_ignore_ascii_case("ost"));
         }

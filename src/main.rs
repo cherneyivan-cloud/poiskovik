@@ -456,9 +456,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Сканирование {} каталог(ов)…", paths.len());
                 let progress = poiskovik::indexer::ScanProgress::default();
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving(
-                    &dir, &paths, &disabled, &progress, &cancel,
-                )?;
+                let summary =
+                    poiskovik::indexer::streaming::index_folders_streaming_preserving_with_outlook(
+                        &dir, &paths, &disabled, &progress, &cancel,
+                    )?;
                 storage::save_roots(&dir, &saved_roots)?;
                 let mut settings = storage::load_settings(&dir);
                 settings.roots = saved_roots.clone();

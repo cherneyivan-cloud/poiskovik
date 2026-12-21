@@ -134,6 +134,30 @@ pub fn index_folders_streaming_preserving(
     progress: &ScanProgress,
     cancel: &AtomicBool,
 ) -> Result<StreamIndexSummary, String> {
+    index_folders_streaming_impl(dir, roots, preserve_roots, progress, cancel, false)
+}
+
+/// Как [`index_folders_streaming_preserving`], но дополнительно автоматически
+/// индексирует найденные PST/OST Outlook (стандартные каталоги Outlook).
+/// Используется приложением (CLI/GUI); тесты вызывают вариант без автообхода.
+pub fn index_folders_streaming_preserving_with_outlook(
+    dir: &Path,
+    roots: &[String],
+    preserve_roots: &[String],
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+) -> Result<StreamIndexSummary, String> {
+    index_folders_streaming_impl(dir, roots, preserve_roots, progress, cancel, true)
+}
+
+fn index_folders_streaming_impl(
+    dir: &Path,
+    roots: &[String],
+    preserve_roots: &[String],
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+    include_outlook_sources: bool,
+) -> Result<StreamIndexSummary, String> {
     let _lock = storage::IndexLock::try_acquire(dir)
         .map_err(|e| format!("не удалось заблокировать индекс: {e}"))?
         .ok_or("индекс занят другим процессом (index/watch)")?;
@@ -207,6 +231,24 @@ pub fn index_folders_streaming_preserving(
         });
     }
     let files = files;
+    // PST/OST Outlook из стандартных каталогов (AppData исключён из обычного
+    // обхода корней). Они обрабатываются отдельно и не меняют курсор/чексум
+    // списка основных файлов — прерванный скан продолжается с того же места.
+    let outlook_files: Vec<std::path::PathBuf> = if include_outlook_sources {
+        let mut found = indexer::pst::outlook_data_files();
+        let known: HashSet<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        found.retain(|p| {
+            let text = p.to_string_lossy().into_owned();
+            !known.contains(&text.to_lowercase())
+                && !storage::path_is_preserved(&text, roots, &preserved)
+        });
+        found
+    } else {
+        Vec::new()
+    };
     let total = files.len() as u64;
 
     // Курсор прошлого запуска валиден только для того же списка и корней.
@@ -347,6 +389,92 @@ pub fn index_folders_streaming_preserving(
         progress.current(),
         "indexing",
     )?;
+
+    // Outlook PST/OST из стандартных каталогов: индексируем до основного
+    // прохода, чтобы письма стали доступны поиску сразу (основной скан может
+    // идти часами). Курсор основного списка файлов при этом не сдвигается.
+    if !outlook_files.is_empty() {
+        let skip = &config.skip_extensions;
+        for path in &outlook_files {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            progress.set_current(path);
+            match indexer::stream_file_controlled(
+                path,
+                next_id,
+                skip,
+                &meta,
+                &containers,
+                &budget,
+                Some(&limiter),
+                Some(cancel),
+            ) {
+                Ok(indexer::StreamFile::Unchanged(_)) => {
+                    reused += 1;
+                    progress.bump_reused();
+                }
+                Ok(indexer::StreamFile::Parsed { docs, container }) => {
+                    if let Some(info) = container {
+                        let ckey = path.to_string_lossy().into_owned();
+                        parsed_containers.insert(ckey.clone());
+                        for d in &docs {
+                            new_inner_keys.insert(d.path.clone());
+                        }
+                        containers.insert(ckey.clone(), info);
+                        pending_containers.push((ckey, info));
+                    }
+                    let mut batch: Vec<(Document, u64)> = Vec::with_capacity(docs.len());
+                    for mut doc in docs {
+                        doc.id = next_id;
+                        next_id += 1;
+                        let hash = tantivy_engine::document_hash(&doc);
+                        let meta_entry = storage::DocMeta::from_document(&doc, hash);
+                        let new_info = storage::DocInfo::from_document(&doc, hash);
+                        let path_key = doc.path.clone();
+                        let prepared = tantivy_engine::dedup_prepare_document(
+                            doc, hash, &meta, &mut dedup, dir,
+                        );
+                        meta.insert(path_key, new_info);
+                        pending_meta.push(meta_entry);
+                        batch.extend(prepared);
+                    }
+                    if !batch.is_empty() {
+                        writer
+                            .upsert_owned(&mut batch)
+                            .map_err(|e| format!("Tantivy: {e}"))?;
+                        appended += batch.len() as u64;
+                    }
+                }
+                Err(err) => {
+                    errors += 1;
+                    eprintln!("streaming: Outlook {} пропущен: {err}", path.display());
+                }
+            }
+        }
+        if !pending_meta.is_empty() || !pending_containers.is_empty() {
+            flush(
+                &mut writer,
+                &mut meta,
+                &mut pending_meta,
+                &mut containers,
+                &mut pending_containers,
+                index_bytes,
+            )?;
+        }
+        since_commit = 0;
+        last_commit = Instant::now();
+        last_progress = Instant::now();
+        save_progress(
+            start_cursor,
+            start_cursor as u64,
+            reused,
+            appended,
+            errors,
+            progress.current(),
+            "indexing",
+        )?;
+    }
 
     let mut offset = start_cursor;
     while offset < files.len() {
@@ -537,6 +665,15 @@ pub fn index_folders_streaming_preserving(
         files
             .binary_search_by(|candidate| candidate.as_path().cmp(p))
             .is_ok()
+            || outlook_files.iter().any(|candidate| {
+                if cfg!(windows) {
+                    candidate
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&p.to_string_lossy())
+                } else {
+                    candidate.as_path() == p
+                }
+            })
     };
     for path in &meta_paths {
         while file_index < files.len() && files[file_index].as_path() < *path {

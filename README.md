@@ -228,12 +228,16 @@ poiskovik pst "C:\Users\me\Documents\Outlook.pst" --import
 #   (PST и OST копируются в %TEMP%\poiskovik-vss; каталог задаётся -OutDir)
 #   poiskovik pst "%TEMP%\poiskovik-vss\Outlook.pst" --import
 
-# Поиск по Outlook PST/OST в тестовом режиме (индексация элементов отдельными
-# документами; по умолчанию *.pst и *.ost пропускаются):
-#   $env:GDESKTOP_OUTLOOK = "1"
-#   poiskovik-cli --index-dir "%LOCALAPPDATA%\poiskovik\test-outlook" index "C:\...\папка с pst"
-#   poiskovik-cli --index-dir "%LOCALAPPDATA%\poiskovik\test-outlook" search "from:ada"
-# В GUI в тестовом режиме появляется отдельная кнопка-фильтр «Outlook».
+# Индексация Outlook PST/OST (включена по умолчанию; автоматически находит
+# PST/OST в %LOCALAPPDATA%\Microsoft\Outlook и Documents\Outlook Files):
+#   poiskovik-cli index "C:\...\папка"     # Outlook-файлы добавляются автоматически
+#   poiskovik-cli search "from:ada"
+#   poiskovik-cli search "category:email"
+# В GUI есть отдельная кнопка-фильтр «Outlook».
+# Отключить индексацию Outlook: $env:GDESKTOP_OUTLOOK = "0".
+# Если Outlook запущен и держит OST/PST — используйте теневую копию VSS или закройте Outlook.
+# При индексации проверяются и восстанавливаются кодировки старых писем
+# (KOI8-R/CP1251/UTF-8, ошибочно прочитанные как CP1251/CP1252).
 # Ограничения: вложения индексируются только именами, BCC не разбирается,
 # RTF-only тело и пароли PST не поддерживаются.
 

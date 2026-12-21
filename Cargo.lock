@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "poiskovik"
-version = "0.2.57"
+version = "0.2.58"
 dependencies = [
  "acadrust",
  "arc-swap",
@@ -3776,6 +3776,7 @@ dependencies = [
  "cfb",
  "clap",
  "eframe",
+ "encoding_rs",
  "flate2",
  "id3",
  "kamadak-exif",

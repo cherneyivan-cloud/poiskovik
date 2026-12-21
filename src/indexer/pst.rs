@@ -9,10 +9,14 @@
 //! ронять или подвешивать индексатор. Если воркер недоступен (unit-тесты,
 //! нестандартный бинарник), разбор идёт на месте в том же потоке.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use encoding_rs::{IBM866, KOI8_R, UTF_8, WINDOWS_1251, WINDOWS_1252};
 
 use crate::core::{Category, Document, EmailMeta};
 
@@ -37,18 +41,96 @@ pub struct PstInfo {
     pub entries: usize,
 }
 
-/// Тестовый режим Outlook: `GDESKTOP_OUTLOOK=1|true|on|yes`.
+/// Индексация Outlook (PST/OST) включена по умолчанию.
 ///
-/// По умолчанию выключен — `pst`/`ost` остаются в списке пропускаемых расширений.
-pub fn outlook_test_mode() -> bool {
-    outlook_test_mode_value(std::env::var("GDESKTOP_OUTLOOK").ok().as_deref())
+/// Отключить можно переменной `GDESKTOP_OUTLOOK=0|false|off|no` (например,
+/// для тестов или если не нужно индексировать переписку). Явное `1/true/on`
+/// оставляет индексацию включённой.
+pub fn outlook_index_enabled() -> bool {
+    outlook_index_enabled_value(std::env::var("GDESKTOP_OUTLOOK").ok().as_deref())
 }
 
-fn outlook_test_mode_value(raw: Option<&str>) -> bool {
-    matches!(
+fn outlook_index_enabled_value(raw: Option<&str>) -> bool {
+    !matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "true" | "on" | "yes")
+        Some("0" | "false" | "off" | "no")
     )
+}
+
+/// Каталоги Outlook по умолчанию: `%LOCALAPPDATA%\Microsoft\Outlook` (OST/PST)
+/// и `%USERPROFILE%\Documents\Outlook Files` (личные PST). `GDESKTOP_OUTLOOK_DIR`
+/// (один или несколько путей через `;`) заменяет стандартные каталоги.
+fn outlook_source_dirs() -> Vec<PathBuf> {
+    if let Some(raw) = std::env::var_os("GDESKTOP_OUTLOOK_DIR") {
+        return std::env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .collect();
+    }
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft").join("Outlook"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            dirs.push(
+                PathBuf::from(profile)
+                    .join("Documents")
+                    .join("Outlook Files"),
+            );
+        }
+        dirs.retain(|d| d.is_dir());
+        dirs
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn outlook_files_in_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if ext == "pst" || ext == "ost" {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    files.dedup_by(|a, b| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
+    files
+}
+
+/// Найденные PST/OST для автоматической индексации Outlook.
+pub fn outlook_data_files() -> Vec<PathBuf> {
+    if !outlook_index_enabled() {
+        return Vec::new();
+    }
+    outlook_files_in_dirs(&outlook_source_dirs())
+}
+
+/// Каталоги, за которыми должен следить watcher для обновления Outlook-индекса.
+pub fn outlook_watch_dirs() -> Vec<PathBuf> {
+    if !outlook_index_enabled() {
+        return Vec::new();
+    }
+    outlook_source_dirs()
 }
 
 /// Максимум элементов из одного PST/OST (`GDESKTOP_OUTLOOK_MAX_ITEMS`, 0 — без лимита).
@@ -220,36 +302,42 @@ fn document_from_item(
 ) -> Option<Document> {
     let entry = &item.entry;
     let mail = &item.mail;
-    let subject = mail
-        .subject
-        .clone()
-        .or_else(|| entry.subject.clone())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let body = mail.body.trim().to_string();
-    let attachments = mail.attachments.join(", ");
+    let subject = repair_legacy_text(
+        mail.subject
+            .as_deref()
+            .or(entry.subject.as_deref())
+            .unwrap_or_default()
+            .trim(),
+    );
+    let body = repair_legacy_text(mail.body.trim());
+    let attachments = repair_legacy_text(&mail.attachments.join(", "));
     if subject.is_empty() && body.is_empty() && attachments.trim().is_empty() {
         return None;
     }
-    let from = mail
-        .from
-        .iter()
-        .map(|m| m.display())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let to = mail
-        .to
-        .iter()
-        .map(|m| m.display())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let cc = mail
-        .cc
-        .iter()
-        .map(|m| m.display())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let from = repair_legacy_text(
+        &mail
+            .from
+            .iter()
+            .map(|m| m.display())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let to = repair_legacy_text(
+        &mail
+            .to
+            .iter()
+            .map(|m| m.display())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let cc = repair_legacy_text(
+        &mail
+            .cc
+            .iter()
+            .map(|m| m.display())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
     let class = item
         .entry
         .message_class
@@ -576,6 +664,200 @@ pub fn outlook_worker(path: &str, mtime_ms: i64) {
     let _ = out.flush();
 }
 
+/// Признаки потенциально «сломанной» кодировки в тексте письма Outlook.
+#[derive(Debug, Default, Clone, Copy)]
+struct TextSignals {
+    cyr: usize,
+    latin_ext_letters: usize,
+    latin_ext_other: usize,
+    replacement: usize,
+    lower_upper_tokens: usize,
+    mixed_script_tokens: usize,
+}
+
+fn text_signals(text: &str) -> TextSignals {
+    let mut sig = TextSignals::default();
+    for ch in text.chars() {
+        let code = ch as u32;
+        if ch == '\u{FFFD}' {
+            sig.replacement += 1;
+        } else if (0x00C0..=0x024F).contains(&code) && ch.is_alphabetic() {
+            sig.latin_ext_letters += 1;
+        } else if !ch.is_alphabetic()
+            && ((0x0080..=0x00FF).contains(&code)
+                || (0x2010..=0x2027).contains(&code)
+                || (0x2030..=0x203A).contains(&code)
+                || code == 0x20AC
+                || code == 0x2122)
+        {
+            sig.latin_ext_other += 1;
+        }
+        if ch.is_alphabetic() && ('\u{0400}'..='\u{04FF}').contains(&ch) {
+            sig.cyr += 1;
+        }
+    }
+    for token in text.split(|c: char| !c.is_alphabetic()) {
+        if token.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = token.chars().collect();
+        // KOI8-R, прочитанный как CP1251, переворачивает регистр:
+        // «Рыжавский» → «тЩЦБЧУЛЙК» (строчная + Заглавные).
+        if chars.len() >= 3 && chars[0].is_lowercase() {
+            let upper = chars[1..].iter().filter(|c| c.is_uppercase()).count();
+            if upper >= 2 && upper * 3 >= (chars.len() - 1) * 2 {
+                sig.lower_upper_tokens += 1;
+            }
+        }
+        let has_lat = chars
+            .iter()
+            .any(|c| c.is_ascii_alphabetic() || (0x00C0..=0x024F).contains(&(*c as u32)));
+        let has_cyr = chars.iter().any(|c| ('\u{0400}'..='\u{04FF}').contains(c));
+        if has_lat && has_cyr {
+            sig.mixed_script_tokens += 1;
+        }
+    }
+    sig
+}
+
+fn is_suspicious_signals(sig: &TextSignals) -> bool {
+    sig.replacement > 0
+        || sig.lower_upper_tokens > 0
+        || sig.mixed_script_tokens > 0
+        || (sig.cyr == 0 && (sig.latin_ext_letters + sig.latin_ext_other) >= 2)
+}
+
+fn mojibake_penalty(sig: &TextSignals) -> i64 {
+    sig.replacement as i64 * 8
+        + sig.latin_ext_letters as i64 * 2
+        + sig.latin_ext_other as i64
+        + sig.lower_upper_tokens as i64 * 6
+        + sig.mixed_script_tokens as i64 * 4
+}
+
+fn encode_exact(enc: &'static encoding_rs::Encoding, text: &str) -> Option<Vec<u8>> {
+    let (bytes, _, had_errors) = enc.encode(text);
+    (!had_errors).then(|| bytes.into_owned())
+}
+
+fn cp1252_reverse() -> &'static HashMap<char, u8> {
+    static MAP: OnceLock<HashMap<char, u8>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::new();
+        for byte in 0u8..=255 {
+            let arr = [byte];
+            if let Some(decoded) =
+                WINDOWS_1252.decode_without_bom_handling_and_without_replacement(&arr)
+            {
+                let mut chars = decoded.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && ch != '\u{FFFD}'
+                {
+                    map.insert(ch, byte);
+                }
+            }
+        }
+        map
+    })
+}
+
+/// Выбирает потерянный байт Windows-1252 (0x81/0x8D/0x8F/0x90/0x9D) внутри
+/// UTF-8 последовательности: pst-markdown заменяет такие байты на U+FFFD.
+fn choose_wildcard_byte(lead: u8, next_is_alpha: bool) -> u8 {
+    match lead {
+        // D0 90 = «А» (частый вариант для заглавной кириллицы).
+        0xD0 => 0x90,
+        // D1 81 = «с», D1 8F = «я».
+        0xD1 => {
+            if next_is_alpha {
+                0x81
+            } else {
+                0x8F
+            }
+        }
+        _ => 0x81,
+    }
+}
+
+fn cp1252_bytes_wildcard(text: &str) -> Option<Vec<u8>> {
+    let rev = cp1252_reverse();
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{FFFD}' {
+            let lead = *bytes.last()?;
+            let next_is_alpha = chars.peek().is_some_and(|c| c.is_alphanumeric());
+            bytes.push(choose_wildcard_byte(lead, next_is_alpha));
+        } else {
+            let byte = rev.get(&ch)?;
+            bytes.push(*byte);
+        }
+    }
+    Some(bytes)
+}
+
+/// Проверяет и восстанавливает текст старых писем Outlook, если он был
+/// прочитан не в той кодировке:
+/// - KOI8-R как Windows-1251 (`тЩЦБЧУЛЙК` → `Рыжавский`);
+/// - Windows-1251 как Windows-1252 (`Îðëîâ` → `Орлов`);
+/// - UTF-8 как Windows-1252 (`Ð”Ð¾Ð±Ñ€Ñ‹Ð¹` → `Добрый`, с восстановлением
+///   потерянных байтов `0x81/0x8D/0x8F/0x90/0x9D` по контексту).
+///
+/// Корректный текст (включая русский, английский, «Café») не меняется.
+pub(crate) fn repair_legacy_text(text: &str) -> String {
+    if text.is_empty() || text.is_ascii() {
+        return text.to_string();
+    }
+    let sig = text_signals(text);
+    if !is_suspicious_signals(&sig) {
+        return text.to_string();
+    }
+    let base_penalty = mojibake_penalty(&sig);
+    let mut best: Option<(i64, String)> = None;
+    let mut consider = |candidate: String| {
+        if candidate.is_empty() || candidate == text {
+            return;
+        }
+        let cand_penalty = mojibake_penalty(&text_signals(&candidate));
+        if cand_penalty < base_penalty
+            && best
+                .as_ref()
+                .is_none_or(|(best_penalty, _)| cand_penalty < *best_penalty)
+        {
+            best = Some((cand_penalty, candidate));
+        }
+    };
+
+    // UTF-8, прочитанный как Windows-1252 (включая потери U+FFFD).
+    if let Some(bytes) = cp1252_bytes_wildcard(text)
+        && let Ok(decoded) = std::str::from_utf8(&bytes)
+    {
+        consider(decoded.to_string());
+    }
+
+    // Перекодировки одиночных кодовых страниц (KOI8-R/CP1251/CP866/CP1252).
+    for wrong in [WINDOWS_1252, WINDOWS_1251, KOI8_R, IBM866] {
+        let Some(bytes) = encode_exact(wrong, text) else {
+            continue;
+        };
+        for true_enc in [WINDOWS_1251, KOI8_R, IBM866, UTF_8] {
+            if true_enc == wrong {
+                continue;
+            }
+            if let Some(decoded) =
+                true_enc.decode_without_bom_handling_and_without_replacement(&bytes)
+            {
+                consider(decoded.into_owned());
+            }
+        }
+    }
+
+    match best {
+        Some((penalty, candidate)) if base_penalty - penalty >= 4 => candidate,
+        _ => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,14 +873,69 @@ mod tests {
     }
 
     #[test]
-    fn outlook_test_mode_values() {
-        assert!(outlook_test_mode_value(Some("1")));
-        assert!(outlook_test_mode_value(Some(" TRUE ")));
-        assert!(outlook_test_mode_value(Some("on")));
-        assert!(outlook_test_mode_value(Some("yes")));
-        assert!(!outlook_test_mode_value(None));
-        assert!(!outlook_test_mode_value(Some("0")));
-        assert!(!outlook_test_mode_value(Some("false")));
+    fn outlook_index_enabled_by_default_and_env_disables() {
+        assert!(outlook_index_enabled_value(None));
+        assert!(outlook_index_enabled_value(Some("1")));
+        assert!(outlook_index_enabled_value(Some("true")));
+        assert!(outlook_index_enabled_value(Some("on")));
+        assert!(!outlook_index_enabled_value(Some("0")));
+        assert!(!outlook_index_enabled_value(Some(" FALSE ")));
+        assert!(!outlook_index_enabled_value(Some("off")));
+        assert!(!outlook_index_enabled_value(Some("no")));
+    }
+
+    #[test]
+    fn repair_old_mail_encodings() {
+        // KOI8-R, прочитанный как Windows-1251.
+        assert_eq!(repair_legacy_text("тЩЦБЧУЛЙК"), "Рыжавский");
+        assert_eq!(repair_legacy_text("бМЕЛУБОДТ"), "Александр");
+        assert_eq!(repair_legacy_text("мЕПОЙДПЧЙЮ"), "Леонидович");
+        // Windows-1251, прочитанный как Windows-1252.
+        assert_eq!(repair_legacy_text("Îðëîâ Àëåêñàíäð"), "Орлов Александр");
+        // UTF-8, прочитанный как Windows-1252.
+        assert_eq!(repair_legacy_text("Ð”Ð¾Ð±Ñ€Ñ‹Ð¹ Ð´ÐµÐ½ÑŒ"), "Добрый день");
+        // Потерянный байт 0x81 («с») в UTF-8-as-CP1252.
+        let broken = "Ð\u{FFFD}ÐµÐ³Ð¾Ð´Ð½Ñ\u{FFFD}";
+        let repaired = repair_legacy_text(broken);
+        assert!(
+            !repaired.contains('\u{FFFD}')
+                && repaired
+                    .chars()
+                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+            "текст восстановлен: {repaired:?}"
+        );
+    }
+
+    #[test]
+    fn repair_keeps_correct_text_unchanged() {
+        for text in [
+            "Добрый день, Иван!",
+            "Рыжавский Александр Леонидович",
+            "Engine notes — draft",
+            "Café at noon?",
+            "«Привет» — мир",
+            "",
+        ] {
+            assert_eq!(repair_legacy_text(text), text, "текст не должен меняться");
+        }
+    }
+
+    #[test]
+    fn outlook_files_discovery_filters_extensions() {
+        let dir = std::env::temp_dir().join("poiskovik_pst_discover");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pst"), b"x").unwrap();
+        std::fs::write(dir.join("b.OST"), b"x").unwrap();
+        std::fs::write(dir.join("c.dat"), b"x").unwrap();
+        std::fs::write(dir.join("empty.pst"), b"").unwrap();
+        let found = outlook_files_in_dirs(std::slice::from_ref(&dir));
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.pst", "b.OST"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

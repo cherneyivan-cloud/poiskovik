@@ -623,7 +623,7 @@ impl App {
         }
         // Следим только за включёнными папками: выключенные не обновляются.
         let roots = storage::active_roots(&settings.roots, &settings.disabled_roots);
-        if roots.is_empty() {
+        if roots.is_empty() && poiskovik::indexer::pst::outlook_data_files().is_empty() {
             return;
         }
         self.watcher = Some(watcher::spawn(

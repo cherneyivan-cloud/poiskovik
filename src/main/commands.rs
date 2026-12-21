@@ -1119,7 +1119,8 @@ pub(super) fn run_watch_streaming(
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let disabled = storage::dedupe_roots(&storage::load_settings(dir).disabled_roots);
     let active = storage::active_roots(paths, &disabled);
-    let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving(
+    let outlook_dirs = poiskovik::indexer::pst::outlook_watch_dirs();
+    let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving_with_outlook(
         dir, &active, &disabled, &progress, &cancel,
     )?;
     // Корни сохраняем, как и обычный index: сервер/поиск знают настройки.
@@ -1140,6 +1141,9 @@ pub(super) fn run_watch_streaming(
     })?;
     for root in &active {
         watcher.watch(std::path::Path::new(root), notify::RecursiveMode::Recursive)?;
+    }
+    for dir in &outlook_dirs {
+        watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
     }
     println!("Слежение за изменениями (Ctrl+C для выхода)…");
     const FULL_SYNC: Duration = Duration::from_secs(600);
@@ -1167,7 +1171,7 @@ pub(super) fn run_watch_streaming(
                 if last_full.elapsed() > FULL_SYNC {
                     let progress = poiskovik::indexer::ScanProgress::default();
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    match poiskovik::indexer::streaming::index_folders_streaming_preserving(
+                    match poiskovik::indexer::streaming::index_folders_streaming_preserving_with_outlook(
                         dir, &active, &disabled, &progress, &cancel,
                     ) {
                         Ok(sum) => println!(

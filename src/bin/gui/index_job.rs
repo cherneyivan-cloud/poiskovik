@@ -7,7 +7,7 @@ use poiskovik::storage;
 /// Список файлов прерванного скана считаем свежим сутки.
 const SCAN_LIST_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Индексирует указанные папки (файловый скан + сохранение снимка индекса).
+/// Индексирует указанные папки (тестовый путь — без автообхода каталогов Outlook).
 #[cfg(test)]
 pub(super) fn index_folders(
     dir: &std::path::Path,
@@ -15,7 +15,7 @@ pub(super) fn index_folders(
     progress: &poiskovik::indexer::ScanProgress,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
-    index_folders_preserving(dir, roots, &[], progress, cancel)
+    index_folders_preserving_impl(dir, roots, &[], progress, cancel, false)
 }
 
 pub(super) fn index_folders_preserving(
@@ -25,17 +25,38 @@ pub(super) fn index_folders_preserving(
     progress: &poiskovik::indexer::ScanProgress,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
+    index_folders_preserving_impl(dir, roots, preserve_roots, progress, cancel, true)
+}
+
+fn index_folders_preserving_impl(
+    dir: &std::path::Path,
+    roots: &[String],
+    preserve_roots: &[String],
+    progress: &poiskovik::indexer::ScanProgress,
+    cancel: &std::sync::atomic::AtomicBool,
+    include_outlook: bool,
+) -> Result<String, String> {
     // По умолчанию — потоковая индексация в Tantivy: в памяти только метаданные,
     // без накопления текстов миллионов документов (иначе на 5 млн файлов
     // процесс разрастался до десятков гигабайт и останавливался).
     if poiskovik::search::tantivy_engine::enabled() {
-        let summary = poiskovik::indexer::streaming::index_folders_streaming_preserving(
-            dir,
-            roots,
-            preserve_roots,
-            progress,
-            cancel,
-        )?;
+        let summary = if include_outlook {
+            poiskovik::indexer::streaming::index_folders_streaming_preserving_with_outlook(
+                dir,
+                roots,
+                preserve_roots,
+                progress,
+                cancel,
+            )?
+        } else {
+            poiskovik::indexer::streaming::index_folders_streaming_preserving(
+                dir,
+                roots,
+                preserve_roots,
+                progress,
+                cancel,
+            )?
+        };
         return Ok(summary.message());
     }
     use poiskovik::indexer::{self, ScanConfig};

@@ -32,6 +32,7 @@ fn serve_returns_xml_results() {
     let out = Command::new(bin())
         .args(["--index-dir", &dir_s, "index", "tests/corpus"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -40,6 +41,7 @@ fn serve_returns_xml_results() {
     let mut child = Command::new(bin())
         .args(["--index-dir", &dir_s, "serve", "--port", &port.to_string()])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -186,6 +188,7 @@ fn background_server_serves_from_current_process() {
     let out = Command::new(bin())
         .args(["--index-dir", &index_s, "index", "tests/corpus"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -227,6 +230,7 @@ fn web_and_desktop_report_real_total_beyond_limit() {
     let out = Command::new(bin())
         .args(["--index-dir", &index_s, "index", &corpus_s])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -280,6 +284,7 @@ fn serve_rejects_foreign_host_and_checks_token() {
     let out = Command::new(bin())
         .args(["--index-dir", &dir_s, "index", "tests/corpus"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -342,6 +347,7 @@ fn serve_reloads_index_after_reindex() {
     let out = Command::new(bin())
         .args(["--index-dir", &index_s, "index", &corpus_s])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -385,6 +391,7 @@ fn serve_reloads_index_after_reindex() {
     let out = Command::new(bin())
         .args(["--index-dir", &index_s, "index", &corpus_s])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .unwrap();
     assert!(out.status.success());

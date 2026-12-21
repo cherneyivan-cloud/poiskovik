@@ -222,6 +222,26 @@ fn ost_and_non_mail_outlook_items_are_indexed_with_categories() {
     let hits = search(&engine, "complete test", false);
     assert_eq!(hits.len(), 1, "текст встречи: {hits:?}");
     assert_eq!(hits[0].category, Category::Calendar);
+    // Проверка старых элементов (2014/2016 годы): дата извлечена и они находятся.
+    assert_eq!(
+        hits[0].mtime_ms, 1_470_097_632_000,
+        "дата встречи 2016-08-02T00:27:12Z"
+    );
+    assert!(
+        meta.values()
+            .any(|i| i.title == "Test appointment" && i.mtime_ms == 1_470_097_632_000)
+    );
+    let old_contact = search(&engine, "subject:\"contact name 1\"", true);
+    assert_eq!(
+        old_contact.len(),
+        1,
+        "старый контакт 2014 года: {old_contact:?}"
+    );
+    assert!(
+        old_contact[0].mtime_ms > 1_401_000_000_000 && old_contact[0].mtime_ms < 1_402_000_000_000,
+        "дата контакта 2014 года: {}",
+        old_contact[0].mtime_ms
+    );
     assert_eq!(search(&engine, "category:contact", true).len(), 2);
     assert_eq!(search(&engine, "category:calendar", true).len(), 1);
     let _ = std::fs::remove_dir_all(&root);
@@ -385,9 +405,7 @@ fn broken_pst_does_not_erase_previous_items() {
 }
 
 #[test]
-fn outlook_test_mode_enables_pst_and_ost_in_scan_config() {
-    // Модульный тест классификации уже проверяет Kind::Skip, здесь — что
-    // включение тестового режима через Once реально снимает пропуск pst/ost.
+fn outlook_indexing_is_enabled_by_default_in_scan_config() {
     enable_outlook();
     let config = poiskovik::indexer::ScanConfig::with_defaults(vec![]);
     assert!(
@@ -396,5 +414,44 @@ fn outlook_test_mode_enables_pst_and_ost_in_scan_config() {
             .iter()
             .any(|e| e.eq_ignore_ascii_case("pst") || e.eq_ignore_ascii_case("ost"))
     );
-    assert!(pst::outlook_test_mode());
+    assert!(pst::outlook_index_enabled());
+}
+
+#[test]
+fn auto_outlook_indexing_discovers_outlook_dir() {
+    enable_outlook();
+    let outlook_dir = temp_dir("auto_outlook_dir");
+    std::fs::copy(fixture("mail.pst"), outlook_dir.join("mail.pst")).unwrap();
+    let index_dir = temp_dir("auto_outlook_index");
+    let root_dir = temp_dir("auto_outlook_empty_root");
+    let root_s = root_dir.to_string_lossy().into_owned();
+
+    // SAFETY: переменную читает только этот тест (остальные используют явные roots).
+    unsafe { std::env::set_var("GDESKTOP_OUTLOOK_DIR", &outlook_dir) };
+    let progress = ScanProgress::default();
+    let cancel = AtomicBool::new(false);
+    let result = poiskovik::indexer::streaming::index_folders_streaming_preserving_with_outlook(
+        &index_dir,
+        std::slice::from_ref(&root_s),
+        &[],
+        &progress,
+        &cancel,
+    );
+    // SAFETY: тот же тест; снимаем подмену каталога Outlook.
+    unsafe { std::env::remove_var("GDESKTOP_OUTLOOK_DIR") };
+    let summary = result.unwrap();
+    assert_eq!(summary.errors, 0);
+    assert_eq!(
+        summary.documents, 4,
+        "PST найден в каталоге Outlook автоматически"
+    );
+    let meta = storage::load_docs_meta(&index_dir);
+    assert!(meta.keys().all(|p| p.starts_with("pst://")));
+    let engine = TantivyEngine::open(&index_dir).unwrap();
+    assert_eq!(search(&engine, "Analytical", false).len(), 1);
+    assert_eq!(search(&engine, "from:ada", true).len(), 2);
+
+    let _ = std::fs::remove_dir_all(&outlook_dir);
+    let _ = std::fs::remove_dir_all(&index_dir);
+    let _ = std::fs::remove_dir_all(&root_dir);
 }

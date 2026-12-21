@@ -32,6 +32,7 @@ fn run(args: &[&str]) -> (bool, String, String) {
     let out = Command::new(cli())
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .expect("запуск poiskovik-cli");
     (

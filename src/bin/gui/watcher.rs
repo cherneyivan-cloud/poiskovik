@@ -77,6 +77,11 @@ pub(super) fn watcher_thread(
             eprintln!("watch: не удалось следить за {root}: {e}");
         }
     }
+    for dir in poiskovik::indexer::pst::outlook_watch_dirs() {
+        if let Err(e) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+            eprintln!("watch: не удалось следить за {}: {e}", dir.display());
+        }
+    }
     let mut worker = poiskovik::indexer::incremental::IncrementalWorker::new_with_disabled(
         index_dir.clone(),
         roots.clone(),

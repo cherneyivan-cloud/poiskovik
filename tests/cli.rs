@@ -31,6 +31,7 @@ fn run(args: &[&str]) -> (bool, String, String) {
     let out = Command::new(bin())
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .output()
         .expect("запуск poiskovik");
     (
@@ -259,6 +260,7 @@ fn pdf_parser_timeout_kills_worker_and_logs_skip() {
     let out = Command::new(bin())
         .args(["--index-dir", &index_s, "index", &corpus_s])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("GDESKTOP_OUTLOOK_DIR", "")
         .env("GDESKTOP_PDF_TIMEOUT_SECS", "1")
         .env("GDESKTOP_PARSER_TEST_STALL_MS", "5000")
         .output()
@@ -383,23 +385,33 @@ fn outlook_pst_test_mode_index_search_and_worker() {
     let index = temp_index_dir("outlook_index");
     let index_s = index.to_string_lossy().into_owned();
 
-    let run_outlook = |args: &[&str], outlook: bool| -> (bool, String, String) {
-        let mut cmd = Command::new(bin());
-        cmd.args(args).current_dir(env!("CARGO_MANIFEST_DIR"));
-        if outlook {
-            cmd.env("GDESKTOP_OUTLOOK", "1");
-        } else {
-            cmd.env_remove("GDESKTOP_OUTLOOK");
-        }
-        let out = cmd.output().expect("запуск poiskovik");
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
+    let run_outlook =
+        |args: &[&str], outlook_dir: Option<&str>, enabled: bool| -> (bool, String, String) {
+            let mut cmd = Command::new(bin());
+            cmd.args(args).current_dir(env!("CARGO_MANIFEST_DIR"));
+            if enabled {
+                cmd.env_remove("GDESKTOP_OUTLOOK");
+            } else {
+                cmd.env("GDESKTOP_OUTLOOK", "0");
+            }
+            match outlook_dir {
+                Some(dir) => {
+                    cmd.env("GDESKTOP_OUTLOOK_DIR", dir);
+                }
+                None => {
+                    cmd.env("GDESKTOP_OUTLOOK_DIR", "");
+                }
+            }
+            let out = cmd.output().expect("запуск poiskovik");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
 
-    let (ok, out, err) = run_outlook(&["--index-dir", &index_s, "index", &root_s], true);
+    // Индексация Outlook включена по умолчанию (без GDESKTOP_OUTLOOK).
+    let (ok, out, err) = run_outlook(&["--index-dir", &index_s, "index", &root_s], None, true);
     assert!(ok, "index Outlook не прошёл: {err}\n{out}");
 
     let search_json = |query: &str| -> Vec<serde_json::Value> {
@@ -413,6 +425,7 @@ fn outlook_pst_test_mode_index_search_and_worker() {
                 "-n",
                 "10",
             ],
+            None,
             true,
         );
         assert!(ok, "search '{query}' не прошёл: {err}\n{out}");
@@ -451,11 +464,15 @@ fn outlook_pst_test_mode_index_search_and_worker() {
     assert!(search_json("cc:charles").len() == 4);
     assert_eq!(search_json("category:email").len(), 4);
 
-    // По умолчанию (без GDESKTOP_OUTLOOK) PST пропускается и не индексируется.
+    // GDESKTOP_OUTLOOK=0 отключает индексацию Outlook (PST пропускается).
     let index_off = temp_index_dir("outlook_off_index");
     let index_off_s = index_off.to_string_lossy().into_owned();
-    let (ok, _out, err) = run_outlook(&["--index-dir", &index_off_s, "index", &root_s], false);
-    assert!(ok, "index без тестового режима: {err}");
+    let (ok, _out, err) = run_outlook(
+        &["--index-dir", &index_off_s, "index", &root_s],
+        None,
+        false,
+    );
+    assert!(ok, "index с отключённым Outlook: {err}");
     let (ok, out, err) = run_outlook(
         &[
             "--index-dir",
@@ -464,16 +481,55 @@ fn outlook_pst_test_mode_index_search_and_worker() {
             "Analytical",
             "--json",
         ],
+        None,
         false,
     );
-    assert!(ok, "search без тестового режима: {err}");
+    assert!(ok, "search с отключённым Outlook: {err}");
     let hits: Vec<serde_json::Value> = serde_json::from_slice(out.as_bytes()).unwrap();
     assert!(
         hits.is_empty(),
-        "PST не должен индексироваться без флага: {hits:?}"
+        "PST не должен индексироваться при GDESKTOP_OUTLOOK=0: {hits:?}"
     );
+
+    // Автопоиск Outlook-каталога (без явного корня с PST).
+    let auto_outlook_dir = temp_index_dir("outlook_auto_dir");
+    std::fs::create_dir_all(&auto_outlook_dir).unwrap();
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/outlook/mail.pst"),
+        auto_outlook_dir.join("mail.pst"),
+    )
+    .unwrap();
+    let auto_root = temp_index_dir("outlook_auto_root");
+    std::fs::create_dir_all(&auto_root).unwrap();
+    let auto_root_s = auto_root.to_string_lossy().into_owned();
+    let auto_outlook_s = auto_outlook_dir.to_string_lossy().into_owned();
+    let index_auto = temp_index_dir("outlook_auto_index");
+    let index_auto_s = index_auto.to_string_lossy().into_owned();
+    let (ok, out, err) = run_outlook(
+        &["--index-dir", &index_auto_s, "index", &auto_root_s],
+        Some(&auto_outlook_s),
+        true,
+    );
+    assert!(ok, "автопоиск Outlook-каталога: {err}\n{out}");
+    let (ok, out, err) = run_outlook(
+        &[
+            "--index-dir",
+            &index_auto_s,
+            "search",
+            "Analytical",
+            "--json",
+        ],
+        Some(&auto_outlook_s),
+        true,
+    );
+    assert!(ok, "поиск после автопоиска Outlook: {err}");
+    let hits: Vec<serde_json::Value> = serde_json::from_slice(out.as_bytes()).unwrap();
+    assert_eq!(hits.len(), 1, "PST найден автоматически: {hits:?}");
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&index);
     let _ = std::fs::remove_dir_all(&index_off);
+    let _ = std::fs::remove_dir_all(&auto_outlook_dir);
+    let _ = std::fs::remove_dir_all(&auto_root);
+    let _ = std::fs::remove_dir_all(&index_auto);
 }
