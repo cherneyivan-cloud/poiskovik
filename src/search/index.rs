@@ -111,6 +111,8 @@ pub struct SearchOptions {
     pub advanced: bool,
     /// Фильтр по имени/части пути папки (без имени файла).
     pub dir_filter: Option<String>,
+    /// Только документы Outlook PST/OST (`pst://…`).
+    pub outlook_only: bool,
 }
 
 impl Default for SearchOptions {
@@ -123,6 +125,7 @@ impl Default for SearchOptions {
             group_threads: true,
             advanced: false,
             dir_filter: None,
+            outlook_only: false,
         }
     }
 }
@@ -415,7 +418,8 @@ impl Index {
         terms
             .iter()
             .map(|term| {
-                if self.postings.contains_key(term) {
+                // Короткий фрагмент («ш» в «Каширское ш.:») ищем как префикс.
+                if term.chars().count() > 1 && self.postings.contains_key(term) {
                     return vec![term.clone()];
                 }
                 let mut variants: Vec<String> = self
@@ -547,6 +551,9 @@ impl Index {
         docs.retain(|&d| self.matches_filters(d, &pq) && self.matches_phrases(d, &pq));
         if let Some(filter) = opts.dir_filter.as_deref() {
             docs.retain(|&d| dir_matches(&self.doc(d).path, filter));
+        }
+        if opts.outlook_only {
+            docs.retain(|&d| self.doc(d).path.starts_with("pst://"));
         }
         let total = docs.len();
 
@@ -918,6 +925,9 @@ impl Index {
         let mut found: Vec<(u32, f64, bool, usize, usize)> = Vec::new();
         let dir_filter = opts.dir_filter.as_deref();
         for (idx, doc) in self.docs.iter().enumerate() {
+            if opts.outlook_only && !doc.path.starts_with("pst://") {
+                continue;
+            }
             if let Some(filter) = dir_filter
                 && !dir_matches(&doc.path, filter)
             {

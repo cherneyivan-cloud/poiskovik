@@ -984,9 +984,28 @@ impl App {
 
     /// Выполняет действие над файлом результата и показывает понятный итог/ошибку.
     fn perform_file_action(&mut self, action: FileAction, path: &str, ctx: &egui::Context) {
+        let is_outlook = path.starts_with("pst://");
+        let index_dir = storage::index_dir();
+        let outlook_source = || {
+            poiskovik::indexer::pst::outlook_source_path(path)
+                .ok_or_else(|| format!("некорректный путь Outlook: {path}"))
+        };
+        let outlook_eml = || poiskovik::indexer::pst::materialize_outlook_eml(&index_dir, path);
         let result = match action {
-            FileAction::Open => open_path(path),
-            FileAction::OpenFolder => reveal_in_folder(path),
+            FileAction::Open => {
+                if is_outlook {
+                    outlook_eml().and_then(|eml| open_path(&eml.to_string_lossy()))
+                } else {
+                    open_path(path)
+                }
+            }
+            FileAction::OpenFolder => {
+                if is_outlook {
+                    outlook_source().and_then(|source| reveal_in_folder(&source))
+                } else {
+                    reveal_in_folder(path)
+                }
+            }
             FileAction::CopyPath => {
                 #[cfg(windows)]
                 {
@@ -998,9 +1017,27 @@ impl App {
                     Ok(())
                 }
             }
-            FileAction::CopyFile => copy_file_to_clipboard(path),
-            FileAction::OpenWith => open_with(path),
-            FileAction::Properties => show_properties(path),
+            FileAction::CopyFile => {
+                if is_outlook {
+                    outlook_eml().and_then(|eml| copy_file_to_clipboard(&eml.to_string_lossy()))
+                } else {
+                    copy_file_to_clipboard(path)
+                }
+            }
+            FileAction::OpenWith => {
+                if is_outlook {
+                    outlook_eml().and_then(|eml| open_with(&eml.to_string_lossy()))
+                } else {
+                    open_with(path)
+                }
+            }
+            FileAction::Properties => {
+                if is_outlook {
+                    outlook_eml().and_then(|eml| show_properties(&eml.to_string_lossy()))
+                } else {
+                    show_properties(path)
+                }
+            }
         };
         match result {
             Ok(()) => match action {
@@ -1293,6 +1330,7 @@ impl App {
         // Поиск — в фоновый поток: тяжёлый запрос не должен замораживать окно.
         let query = self.query.clone();
         let filter = self.filter;
+        let outlook_only = filter == Filter::Outlook;
         let dir_filter = self.dir_filter.trim().to_lowercase();
         let dir_filter = if dir_filter.is_empty() {
             None
@@ -1319,6 +1357,7 @@ impl App {
                         limit,
                         advanced,
                         dir_filter: dir_filter.clone(),
+                        outlook_only,
                         ..Default::default()
                     },
                 )
@@ -1329,8 +1368,12 @@ impl App {
             let mut narrowed_hits: Option<usize> = None;
             if filter != Filter::All {
                 hits.retain(|h| filter.matches(&h.path, &h.file_name));
-                narrowed = true;
-                narrowed_hits = Some(hits.len());
+                if !outlook_only {
+                    // Остальные фильтры клиентские: точное число считаем после отсева.
+                    // Для Outlook фильтр уже применён движком, total движка точен.
+                    narrowed = true;
+                    narrowed_hits = Some(hits.len());
+                }
             }
             if dir_filter.is_some() {
                 narrowed = true;

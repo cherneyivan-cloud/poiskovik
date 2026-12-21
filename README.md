@@ -233,7 +233,8 @@ poiskovik pst "C:\Users\me\Documents\Outlook.pst" --import
 #   poiskovik-cli index "C:\...\папка"     # Outlook-файлы добавляются автоматически
 #   poiskovik-cli search "from:ada"
 #   poiskovik-cli search "category:email"
-# В GUI есть отдельная кнопка-фильтр «Outlook».
+# В GUI есть отдельная кнопка-фильтр «Outlook»; «Открыть» у письма Outlook
+# создаёт временный .eml из индекса и открывает его в почтовом клиенте.
 # Отключить индексацию Outlook: $env:GDESKTOP_OUTLOOK = "0".
 # Если Outlook запущен и держит OST/PST — используйте теневую копию VSS или закройте Outlook.
 # При индексации проверяются и восстанавливаются кодировки старых писем

@@ -1043,6 +1043,7 @@ impl TantivyEngine {
             None => self.build_query(&pq, false),
         };
         let exact = self.with_dir_filter(exact, opts.dir_filter.as_deref())?;
+        let exact = self.with_outlook_filter(exact, opts.outlook_only)?;
         let mut result = searcher.search(&*exact, &collector)?;
         // Часть слова («Доброква» → «Доброквашин»): если точных терминов нет,
         // повторяем запрос с префиксным раскрытием (дороже, поэтому только fallback).
@@ -1056,6 +1057,7 @@ impl TantivyEngine {
                 None => self.build_query(&pq, true),
             };
             let prefixed = self.with_dir_filter(prefixed, opts.dir_filter.as_deref())?;
+            let prefixed = self.with_outlook_filter(prefixed, opts.outlook_only)?;
             result = searcher.search(&*prefixed, &collector)?;
         }
         // Подсветка: для расширенного запроса — слова из дерева условий.
@@ -1197,6 +1199,27 @@ impl TantivyEngine {
         Ok(Box::new(BooleanQuery::new(clauses)))
     }
 
+    /// Ограничивает выдачу документами Outlook (`pst://…`) на уровне Tantivy,
+    /// чтобы фильтр «Outlook» не терял результаты после общего top-N.
+    fn with_outlook_filter(
+        &self,
+        query: Box<dyn Query>,
+        outlook_only: bool,
+    ) -> Result<Box<dyn Query>, TantivyError> {
+        if !outlook_only {
+            return Ok(query);
+        }
+        let prefix = FuzzyTermQuery::new_prefix(
+            Term::from_field_text(self.fields.path_lc, "pst://"),
+            0,
+            true,
+        );
+        Ok(Box::new(BooleanQuery::new(vec![
+            (Occur::Must, query),
+            (Occur::Must, Box::new(prefix)),
+        ])))
+    }
+
     fn group_hits(
         &self,
         raw: Vec<(SearchHit, u64)>,
@@ -1318,7 +1341,8 @@ impl TantivyEngine {
         ];
         let term_query = |field: Field, term: &str| -> Box<dyn Query> {
             let t = Term::from_field_text(field, term);
-            if prefix {
+            // Однобуквенные фрагменты («Каширское ш.» / «шоссе») — префиксом.
+            if prefix || term.chars().count() <= 1 {
                 Box::new(FuzzyTermQuery::new_prefix(t, 0, true))
             } else {
                 Box::new(TermQuery::new(t, IndexRecordOption::Basic))
@@ -1530,6 +1554,9 @@ impl TantivyEngine {
 
     fn term_query(&self, field: Field, term: &str, prefix: bool) -> Box<dyn Query> {
         let t = Term::from_field_text(field, term);
+        // Однобуквенные фрагменты («Каширское ш.» / «шоссе») ищем как префикс,
+        // иначе «ш» находится только как отдельное слово и теряет «шоссе».
+        let prefix = prefix || term.chars().count() <= 1;
         if prefix {
             Box::new(FuzzyTermQuery::new_prefix(t, 0, true))
         } else {

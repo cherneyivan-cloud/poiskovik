@@ -161,6 +161,22 @@ fn pst_indexes_items_and_searches_mail_fields() {
     // Similarly для категории.
     assert_eq!(search(&engine, "category:email", true).len(), 4);
 
+    // Виртуальный путь pst:// нельзя открыть в ShellExecute — письмо
+    // материализуется во временный .eml из текста индекса.
+    let hit = search(&engine, "Analytical", false).remove(0);
+    assert_eq!(
+        pst::outlook_source_path(&hit.path).as_deref(),
+        Some(root.join("mail.pst").to_string_lossy().as_ref())
+    );
+    let eml = pst::materialize_outlook_eml(&index_dir, &hit.path).expect("eml");
+    let eml_text = std::fs::read_to_string(&eml).unwrap();
+    assert!(
+        eml_text.contains("Subject: Engine notes — draft"),
+        "{eml_text}"
+    );
+    assert!(eml_text.contains("Here are the notes on the Analytical Engine."));
+    let _ = std::fs::remove_file(&eml);
+
     // Повторный проход по неизменённому PST переиспользует контейнер без дублей.
     let again = index_root(&index_dir, &root);
     assert_eq!(again.errors, 0);
@@ -399,6 +415,61 @@ fn broken_pst_does_not_erase_previous_items() {
     let engine = TantivyEngine::open(&index_dir).unwrap();
     assert!(search(&engine, "Analytical", false).is_empty());
     assert_eq!(search(&engine, "complete test", false).len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&index_dir);
+}
+
+#[test]
+fn outlook_only_filter_and_short_term_prefix() {
+    enable_outlook();
+    let root = temp_dir("filter_root");
+    let index_dir = temp_dir("filter_index");
+    std::fs::copy(fixture("mail.pst"), root.join("mail.pst")).unwrap();
+    std::fs::write(
+        root.join("other.txt"),
+        "Каширское шоссе — заметка вне Outlook; Analytical Engine",
+    )
+    .unwrap();
+    let summary = index_root(&index_dir, &root);
+    assert_eq!(summary.errors, 0);
+    assert_eq!(summary.documents, 5);
+    let engine = TantivyEngine::open(&index_dir).unwrap();
+
+    // `ш` в «Каширское ш.:» должно находить и «шоссе» (префикс короткого слова).
+    let hits = search(&engine, "Каширское ш", false);
+    assert_eq!(hits.len(), 1, "префикс «ш» находит шоссе: {hits:?}");
+    assert_eq!(hits[0].file_name, "other.txt");
+
+    // Обычный поиск видит и файл, и письма Outlook.
+    let hits = search(&engine, "Analytical", false);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    // Серверный фильтр Outlook не теряет письма из-за top-N файлов и даёт точный total.
+    let (hits, total) = engine.search_with_total(
+        "Analytical",
+        &SearchOptions {
+            limit: 10,
+            advanced: false,
+            outlook_only: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(total, 1, "total считается после фильтра Outlook");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].path.starts_with("pst://"));
+    assert_eq!(hits[0].title, "Engine notes — draft");
+
+    let (hits, total) = engine.search_with_total(
+        "Каширское ш",
+        &SearchOptions {
+            limit: 10,
+            advanced: false,
+            outlook_only: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(total, 0, "файл вне Outlook исключён");
+    assert!(hits.is_empty());
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&index_dir);

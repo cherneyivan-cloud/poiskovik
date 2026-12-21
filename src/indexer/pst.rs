@@ -10,6 +10,7 @@
 //! нестандартный бинарник), разбор идёт на месте в том же потоке.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -257,6 +258,110 @@ pub fn category_for_message_class(class: Option<&str>) -> Category {
 pub fn outlook_doc_prefix(source: &Path) -> String {
     let normalized = crate::storage::normalize_root_path(&source.to_string_lossy());
     format!("pst://{normalized}#")
+}
+
+/// Возвращает путь к исходному PST/OST для виртуального пути `pst://<путь>#<id>`.
+pub fn outlook_source_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("pst://")?;
+    let (source, id) = rest.rsplit_once('#')?;
+    if source.is_empty() || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(source.to_string())
+}
+
+fn stable_path_hash(path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Делит сохранённый текст Outlook-документа на заголовки и тело.
+fn split_outlook_content(content: &str) -> (Vec<(String, String)>, &str) {
+    let mut headers = Vec::new();
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if raw.trim().is_empty() {
+            offset = (offset + line.len()).min(content.len());
+            break;
+        }
+        let Some((key, value)) = raw.split_once(':') else {
+            break;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "folder"
+                | "message-class"
+                | "from"
+                | "to"
+                | "cc"
+                | "bcc"
+                | "subject"
+                | "attachments"
+                | "date"
+        ) {
+            headers.push((key, value.trim().to_string()));
+            offset = (offset + line.len()).min(content.len());
+        } else {
+            break;
+        }
+    }
+    (headers, &content[offset.min(content.len())..])
+}
+
+fn single_line(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Готовит временный `.eml` для найденного письма Outlook из сохранённого
+/// текста индекса. Нужен для открытия/копирования виртуальных `pst://…`
+/// документов, которые нельзя передать напрямую в ShellExecute.
+pub fn materialize_outlook_eml(index_dir: &Path, path: &str) -> Result<PathBuf, String> {
+    if outlook_source_path(path).is_none() {
+        return Err(format!("некорректный путь Outlook: {path}"));
+    }
+    let content = crate::search::tantivy_engine::fetch_stored_content(index_dir, path)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "письмо не найдено в индексе (текст недоступен)".to_string())?;
+    let (headers, body) = split_outlook_content(&content);
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+    };
+    let mut eml = String::new();
+    for (label, value) in [
+        ("From", header("from")),
+        ("To", header("to")),
+        ("Cc", header("cc")),
+        ("Subject", header("subject")),
+        ("Date", header("date")),
+    ] {
+        let value = single_line(&repair_legacy_text(value));
+        if !value.is_empty() {
+            let _ = writeln!(eml, "{label}: {value}");
+        }
+    }
+    let _ = writeln!(eml, "X-Poiskovik-Outlook-Path: {path}");
+    let _ = writeln!(eml, "MIME-Version: 1.0");
+    let _ = writeln!(eml, "Content-Type: text/plain; charset=utf-8");
+    let _ = writeln!(eml, "Content-Transfer-Encoding: 8bit");
+    let _ = writeln!(eml);
+    eml.push_str(&repair_legacy_text(body));
+    let dir = std::env::temp_dir().join("poiskovik-mail");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не удалось создать временный каталог писем: {e}"))?;
+    let dest = dir.join(format!("outlook-{:016x}.eml", stable_path_hash(path)));
+    std::fs::write(&dest, eml.as_bytes())
+        .map_err(|e| format!("не удалось сохранить письмо во временный файл: {e}"))?;
+    Ok(dest)
 }
 
 /// Разбор PST/OST на месте (в текущем потоке). `Pst` не `Send`, поэтому все
@@ -936,6 +1041,20 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.pst", "b.OST"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outlook_source_path_parses_virtual_path() {
+        assert_eq!(
+            outlook_source_path("pst://C:\\Mail\\mail.pst#2097156").as_deref(),
+            Some("C:\\Mail\\mail.pst")
+        );
+        assert_eq!(
+            outlook_source_path("pst://C:\\Mail\\mail.ost#1").as_deref(),
+            Some("C:\\Mail\\mail.ost")
+        );
+        assert_eq!(outlook_source_path("C:\\Mail\\mail.pst#1"), None);
+        assert_eq!(outlook_source_path("pst://C:\\Mail\\mail.pst#notnum"), None);
     }
 
     #[test]

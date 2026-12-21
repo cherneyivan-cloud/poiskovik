@@ -87,6 +87,7 @@ fn main() {
                 group_threads: false,
                 advanced: false,
                 dir_filter: None,
+                outlook_only: false,
             },
         );
         let our_order: Vec<String> = our_hits

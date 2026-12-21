@@ -1040,6 +1040,26 @@ fn handle_connection(
         match query_param(target, "path") {
             Some(path) if !path.trim().is_empty() => {
                 let mode = query_param(target, "mode").unwrap_or_else(|| "open".to_string());
+                if path.starts_with("pst://") {
+                    let outcome: Result<&'static str, String> = if mode == "folder" {
+                        match crate::indexer::pst::outlook_source_path(&path) {
+                            Some(source) if std::path::Path::new(&source).is_file() => {
+                                Ok(open_path_request(&source, "folder"))
+                            }
+                            Some(_) => Err("файл Outlook не найден".to_string()),
+                            None => Err("некорректный путь Outlook".to_string()),
+                        }
+                    } else {
+                        crate::indexer::pst::materialize_outlook_eml(dir, &path)
+                            .map(|eml| open_path_request(&eml.to_string_lossy(), &mode))
+                    };
+                    match outcome {
+                        Ok("ok") => respond(&stream, "200 OK", "ok"),
+                        Ok(status) => respond(&stream, "200 OK", status),
+                        Err(msg) => respond(&stream, "400 Bad Request", &msg),
+                    }
+                    return;
+                }
                 match validate_open_path(dir, &path) {
                     Ok(valid_path) => {
                         let status = open_path_request(&valid_path.to_string_lossy(), &mode);
@@ -1135,6 +1155,7 @@ fn handle_connection(
                         group_threads: true,
                         advanced,
                         dir_filter: dir_opt.clone(),
+                        outlook_only: false,
                     },
                 )
             })) {

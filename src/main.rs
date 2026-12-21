@@ -645,6 +645,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 group_threads: !all_threads && !no_grouping,
                 advanced,
                 dir_filter: None,
+                outlook_only: false,
             };
             let (hits, total) = index.search_with_total(&query, &opts);
             if json {
