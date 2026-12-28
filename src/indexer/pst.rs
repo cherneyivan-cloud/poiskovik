@@ -315,7 +315,96 @@ fn split_outlook_content(content: &str) -> (Vec<(String, String)>, &str) {
 }
 
 fn single_line(value: &str) -> String {
-    value.replace(['\r', '\n'], " ").trim().to_string()
+    let cleaned: String = value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Кодирует не-ASCII текст в MIME encoded-words (`=?UTF-8?B?...?=`) по RFC 2047,
+/// разбивая на слова не длиннее 42 байт UTF-8 (чтобы строка заголовка не
+/// превышала лимит RFC 2047 и корректно читалась Outlook/почтовыми клиентами).
+fn push_mime_word(text: &str, start: usize, end: usize, out: &mut String) {
+    use base64::Engine as _;
+    if end <= start {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str("=?UTF-8?B?");
+    out.push_str(&base64::engine::general_purpose::STANDARD.encode(&text.as_bytes()[start..end]));
+    out.push_str("?=");
+}
+
+fn encode_mime_words(text: &str) -> String {
+    const MAX_BYTES: usize = 42;
+    let mut out = String::new();
+    let mut chunk_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next - chunk_start > MAX_BYTES && idx > chunk_start {
+            push_mime_word(text, chunk_start, idx, &mut out);
+            chunk_start = idx;
+        }
+    }
+    push_mime_word(text, chunk_start, text.len(), &mut out);
+    out
+}
+
+/// Заголовок (Subject и др.): ASCII оставляем как есть, остальное — RFC 2047.
+fn encode_header_value(value: &str) -> String {
+    let cleaned = single_line(value);
+    if cleaned.is_ascii() {
+        cleaned
+    } else {
+        encode_mime_words(&cleaned)
+    }
+}
+
+fn encode_address_list(value: &str) -> String {
+    let cleaned = single_line(value);
+    if cleaned.is_ascii() {
+        return cleaned;
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle_depth = 0i32;
+    let mut in_quote = false;
+    for (idx, ch) in cleaned.char_indices() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            '<' if !in_quote => angle_depth += 1,
+            '>' if !in_quote => angle_depth -= 1,
+            ',' if !in_quote && angle_depth == 0 => {
+                parts.push(&cleaned[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&cleaned[start..]);
+    parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| {
+            let part = part.trim();
+            if part.is_ascii() {
+                return part.to_string();
+            }
+            if let Some(lt) = part.rfind('<') {
+                let name = part[..lt].trim();
+                let addr = part[lt..].trim();
+                if name.is_empty() {
+                    return addr.to_string();
+                }
+                return format!("{} {}", encode_mime_words(name), addr);
+            }
+            encode_mime_words(part)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Готовит временный `.eml` для найденного письма Outlook из сохранённого
@@ -346,10 +435,18 @@ pub fn materialize_outlook_eml(index_dir: &Path, path: &str) -> Result<PathBuf, 
     ] {
         let value = single_line(&repair_legacy_text(value));
         if !value.is_empty() {
-            let _ = writeln!(eml, "{label}: {value}");
+            let encoded = match label {
+                "From" | "To" | "Cc" => encode_address_list(&value),
+                _ => encode_header_value(&value),
+            };
+            let _ = writeln!(eml, "{label}: {encoded}");
         }
     }
-    let _ = writeln!(eml, "X-Poiskovik-Outlook-Path: {path}");
+    let _ = writeln!(
+        eml,
+        "X-Poiskovik-Outlook-Path: {}",
+        encode_header_value(path)
+    );
     let _ = writeln!(eml, "MIME-Version: 1.0");
     let _ = writeln!(eml, "Content-Type: text/plain; charset=utf-8");
     let _ = writeln!(eml, "Content-Transfer-Encoding: 8bit");
@@ -1055,6 +1152,62 @@ mod tests {
         );
         assert_eq!(outlook_source_path("C:\\Mail\\mail.pst#1"), None);
         assert_eq!(outlook_source_path("pst://C:\\Mail\\mail.pst#notnum"), None);
+    }
+
+    #[test]
+    fn mime_headers_encode_non_ascii_for_outlook() {
+        use base64::Engine as _;
+        let from = "Хлистунов Антон Викторович <a.khlistunov@stroytransgaz.com>";
+        let encoded = encode_address_list(from);
+        assert!(
+            encoded.contains("<a.khlistunov@stroytransgaz.com>"),
+            "{encoded}"
+        );
+        assert!(encoded.contains("=?UTF-8?B?"), "{encoded}");
+        // Декодируем encoded-words обратно и сверяем имя.
+        let mut decoded = String::new();
+        for word in encoded.split_whitespace() {
+            if word.starts_with("=?UTF-8?B?") && word.ends_with("?=") {
+                let b64 = &word["=?UTF-8?B?".len()..word.len() - 2];
+                decoded.push_str(
+                    &String::from_utf8(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        assert_eq!(decoded, "Хлистунов Антон Викторович");
+
+        let subject = encode_header_value("FW: Каширское ш.: ППП 2 ЛС1");
+        assert!(subject.starts_with("=?UTF-8?B?"), "{subject}");
+        let b64 = &subject["=?UTF-8?B?".len()..subject.len() - 2];
+        assert_eq!(
+            String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .unwrap()
+            )
+            .unwrap(),
+            "FW: Каширское ш.: ППП 2 ЛС1"
+        );
+
+        // ASCII-заголовки и адреса остаются без изменений.
+        assert_eq!(
+            encode_address_list("Ada Lovelace <ada@example.com>"),
+            "Ada Lovelace <ada@example.com>"
+        );
+        assert_eq!(encode_header_value("Hello"), "Hello");
+        let multi = encode_address_list("Хлистунов <a@x.ru>, Черней <i@x.ru>, ascii@y.ru");
+        assert!(multi.contains("<a@x.ru>"), "{multi}");
+        assert!(multi.contains("<i@x.ru>"), "{multi}");
+        assert!(multi.contains("ascii@y.ru"), "{multi}");
+        assert!(
+            multi.is_ascii(),
+            "все заголовки адресов должны быть ASCII: {multi}"
+        );
     }
 
     #[test]

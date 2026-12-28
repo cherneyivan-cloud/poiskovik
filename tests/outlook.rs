@@ -170,9 +170,14 @@ fn pst_indexes_items_and_searches_mail_fields() {
     );
     let eml = pst::materialize_outlook_eml(&index_dir, &hit.path).expect("eml");
     let eml_text = std::fs::read_to_string(&eml).unwrap();
+    let header_block = eml_text.split("\n\n").next().unwrap_or("");
     assert!(
-        eml_text.contains("Subject: Engine notes — draft"),
-        "{eml_text}"
+        header_block.is_ascii(),
+        "заголовки .eml должны быть ASCII/RFC 2047: {header_block}"
+    );
+    assert!(
+        eml_text.contains("Subject: =?UTF-8?B?"),
+        "не-ASCII тема кодируется RFC 2047: {eml_text}"
     );
     assert!(eml_text.contains("Here are the notes on the Analytical Engine."));
     let _ = std::fs::remove_file(&eml);
